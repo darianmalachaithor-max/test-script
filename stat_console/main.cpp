@@ -787,6 +787,8 @@ bool gDuplicateCallbackLogged = false;
 bool gDuplicateInitLogged = false;
 bool gLoadingIndicatorLogged = false;
 bool gFirstOverlayFrameLogged = false;
+bool gUsingDefaultFontFallback = false;
+bool gFontTextureReady = false;
 volatile LONG gRenderFromPresent = 0;
 volatile LONG gRenderFrameCount = 0;
 volatile LONG gFrameActive = 0;
@@ -2209,6 +2211,97 @@ void DrawLoadingIndicator(IDirect3DDevice9 *device) {
     }
 }
 
+void DrawFatalIndicator(IDirect3DDevice9 *device) {
+    bool ownsScene = false;
+    if (!EnterOverlayScene(device, ownsScene))
+        return;
+    IDirect3DStateBlock9 *state = nullptr;
+    if (FAILED(device->CreateStateBlock(D3DSBT_ALL, &state)) || !state) {
+        LeaveOverlayScene(device, ownsScene);
+        return;
+    }
+    state->Capture();
+    const LoadingIndicatorVertex box[] = {
+        {12.0f, 12.0f, 0.0f, 1.0f, D3DCOLOR_ARGB(235, 180, 20, 20)},
+        {32.0f, 12.0f, 0.0f, 1.0f, D3DCOLOR_ARGB(235, 180, 20, 20)},
+        {32.0f, 32.0f, 0.0f, 1.0f, D3DCOLOR_ARGB(235, 180, 20, 20)},
+        {12.0f, 12.0f, 0.0f, 1.0f, D3DCOLOR_ARGB(235, 180, 20, 20)},
+        {32.0f, 32.0f, 0.0f, 1.0f, D3DCOLOR_ARGB(235, 180, 20, 20)},
+        {12.0f, 32.0f, 0.0f, 1.0f, D3DCOLOR_ARGB(235, 180, 20, 20)},
+    };
+    device->SetPixelShader(nullptr);
+    device->SetVertexShader(nullptr);
+    device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+    device->SetRenderState(D3DRS_ZENABLE, FALSE);
+    device->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+    device->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+    device->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+    device->SetTexture(0, nullptr);
+    device->DrawPrimitiveUP(
+        D3DPT_TRIANGLELIST, 2, box, sizeof(LoadingIndicatorVertex));
+    state->Apply();
+    state->Release();
+    LeaveOverlayScene(device, ownsScene);
+}
+
+bool CreateImGuiContext(HWND window, IDirect3DDevice9 *device,
+                        bool useEmbeddedFont) {
+    EnsureConfigPaths();
+    LoadAppearanceSettings();
+    LoadLayoutSettings();
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO &io = ImGui::GetIO();
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    io.IniFilename = gImGuiIniPath.c_str();
+    io.LogFilename = nullptr;
+    if (useEmbeddedFont) {
+        ImFontConfig fontConfig;
+        fontConfig.FontDataOwnedByAtlas = false;
+        fontConfig.OversampleH = 1;
+        fontConfig.OversampleV = 1;
+        fontConfig.PixelSnapH = true;
+        ImFont *font = io.Fonts->AddFontFromMemoryTTF(
+            nfsmw_droid_sans_ttf,
+            static_cast<int>(nfsmw_droid_sans_ttf_size),
+            16.0f, &fontConfig, io.Fonts->GetGlyphRangesDefault());
+        if (!font) {
+            RuntimeLog("Droid Sans atlas registration failed");
+            ImGui::DestroyContext();
+            return false;
+        }
+    } else {
+        io.Fonts->AddFontDefault();
+    }
+    ConfigureStyle();
+
+    if (!ImGui_ImplWin32_Init(window) || !ImGui_ImplDX9_Init(device)) {
+        RuntimeLog("ImGui platform/renderer initialization failed");
+        ImGui_ImplWin32_Shutdown();
+        ImGui::DestroyContext();
+        return false;
+    }
+    if (!ImGui_ImplDX9_CreateDeviceObjects()) {
+        RuntimeLog(useEmbeddedFont
+                       ? "Droid Sans DX9 font texture creation failed"
+                       : "Default font DX9 texture creation failed");
+        ImGui_ImplDX9_Shutdown();
+        ImGui_ImplWin32_Shutdown();
+        ImGui::DestroyContext();
+        return false;
+    }
+    gFontTextureReady =
+        static_cast<uintptr_t>(ImGui::GetIO().Fonts->TexID) != 0;
+    if (!gFontTextureReady) {
+        RuntimeLog("ImGui font texture created without a DX9 texture ID");
+        ImGui_ImplDX9_Shutdown();
+        ImGui_ImplWin32_Shutdown();
+        ImGui::DestroyContext();
+        return false;
+    }
+    return true;
+}
+
 bool InitializeOverlay(IDirect3DDevice9 *device) {
     if (gImGuiInitialized)
         return device == gDevice;
@@ -2230,39 +2323,19 @@ bool InitializeOverlay(IDirect3DDevice9 *device) {
         return false;
     }
 
-    EnsureConfigPaths();
-    LoadAppearanceSettings();
-    LoadLayoutSettings();
     IMGUI_CHECKVERSION();
-    ImGui::CreateContext();
-    ImGuiIO &io = ImGui::GetIO();
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-    io.IniFilename = gImGuiIniPath.c_str();
-    io.LogFilename = nullptr;
-    ImFontConfig fontConfig;
-    fontConfig.FontDataOwnedByAtlas = false;
-    fontConfig.OversampleH = 2;
-    fontConfig.OversampleV = 2;
-    fontConfig.PixelSnapH = true;
-    ImFont *font = io.Fonts->AddFontFromMemoryTTF(
-        nfsmw_droid_sans_ttf,
-        static_cast<int>(nfsmw_droid_sans_ttf_size),
-        18.0f, &fontConfig, io.Fonts->GetGlyphRangesDefault());
-    if (!font) {
-        io.Fonts->AddFontDefault();
-        RuntimeLog("Droid Sans font initialization failed; default font used");
-    }
-    ConfigureStyle();
-
-    if (!ImGui_ImplWin32_Init(window) ||
-        !ImGui_ImplDX9_Init(device)) {
-        if (!gInitFailureLogged) {
-            RuntimeLog("ImGui backend initialization failed");
-            gInitFailureLogged = true;
+    if (!CreateImGuiContext(window, device, true)) {
+        RuntimeLog("Retrying ImGui with known-working default font");
+        if (!CreateImGuiContext(window, device, false)) {
+            if (!gInitFailureLogged) {
+                RuntimeLog("ImGui init failed for both font paths");
+                gInitFailureLogged = true;
+            }
+            return false;
         }
-        ImGui_ImplWin32_Shutdown();
-        ImGui::DestroyContext();
-        return false;
+        gUsingDefaultFontFallback = true;
+    } else {
+        gUsingDefaultFontFallback = false;
     }
 
     gDevice = device;
@@ -2273,8 +2346,13 @@ bool InitializeOverlay(IDirect3DDevice9 *device) {
     gDuplicateInitLogged = false;
     char message[160] = {};
     std::snprintf(message, sizeof(message),
-                  "ImGui Win32/DX9 initialized hwnd=0x%p device=0x%p",
-                  window, device);
+                  "ImGui Win32/DX9 initialized hwnd=0x%p device=0x%p "
+                  "font=%s tex=0x%p",
+                  window, device,
+                  gUsingDefaultFontFallback ? "default" : "DroidSans",
+                  reinterpret_cast<void *>(
+                      static_cast<uintptr_t>(
+                          ImGui::GetIO().Fonts->TexID)));
     RuntimeLog(message);
     return true;
 }
@@ -2999,12 +3077,25 @@ void OnEndScene(void *rawDevice) {
     }
     if (!gImGuiInitialized) {
         if (!InitializeOverlay(device)) {
-            DrawLoadingIndicator(device);
+            if (gInitFailureLogged)
+                DrawFatalIndicator(device);
+            else
+                DrawLoadingIndicator(device);
             return;
         }
     }
     if (device != gDevice)
         return;
+
+    if (!gFontTextureReady ||
+        static_cast<uintptr_t>(ImGui::GetIO().Fonts->TexID) == 0) {
+        if (!gInitFailureLogged) {
+            RuntimeLog("Overlay render skipped: DX9 font texture is unavailable");
+            gInitFailureLogged = true;
+        }
+        DrawFatalIndicator(device);
+        return;
+    }
 
     PollHotkey();
     if (!gVisible) {
@@ -3027,6 +3118,13 @@ void OnEndScene(void *rawDevice) {
     }
 
     ImGui_ImplDX9_NewFrame();
+    if (!gFontTextureReady ||
+        static_cast<uintptr_t>(ImGui::GetIO().Fonts->TexID) == 0) {
+        RuntimeLog("Overlay render skipped: DX9 NewFrame lost font texture");
+        LeaveOverlayScene(device, ownsScene);
+        DrawFatalIndicator(device);
+        return;
+    }
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();
     DrawOverlay();
@@ -3077,13 +3175,20 @@ void OnReset(void *, int post) {
     if (!gImGuiInitialized)
         return;
     if (!post) {
+        gFontTextureReady = false;
         RuntimeLog(gVisible
                        ? "D3D9 reset: invalidating while overlay visible"
                        : "D3D9 reset: invalidating while overlay hidden");
         ImGui_ImplDX9_InvalidateDeviceObjects();
     } else {
-        RuntimeLog(ImGui_ImplDX9_CreateDeviceObjects()
-                       ? "D3D9 reset: ImGui objects recreated"
+        const bool recreated =
+            ImGui_ImplDX9_CreateDeviceObjects();
+        gFontTextureReady =
+            recreated &&
+            static_cast<uintptr_t>(
+                ImGui::GetIO().Fonts->TexID) != 0;
+        RuntimeLog(gFontTextureReady
+                       ? "D3D9 reset: ImGui objects recreated with font texture"
                        : "D3D9 reset: ImGui object recreation failed");
     }
 }

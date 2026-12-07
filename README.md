@@ -122,6 +122,13 @@ ImGui overlay frame valid=1 draw_lists=... vertices=... indices=...
 ImGui DX9 DrawData submitted in active EndScene
 ```
 
+If the embedded Droid Sans DX9 texture cannot be created, the ASI retries once
+with ImGui's known-working default font. It never reports a ready backend
+until the font atlas has a non-null DX9 texture ID. A persistent font/init
+failure draws a small red square in the upper-left and logs either
+`Droid Sans DX9 font texture creation failed` or
+`Default font DX9 texture creation failed`.
+
 Both vtable slots remain attached and are monitored. EndScene becomes the
 renderer while recurring; Present activates only if EndScene has stopped for
 the fallback window. This prevents double rendering while guaranteeing a
