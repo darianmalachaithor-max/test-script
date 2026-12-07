@@ -181,6 +181,10 @@ bool LoadVehicle(const std::string &name, Vehicle &vehicle) {
     loaded.suspension = Linked(loaded.pvehicle, "suspension");
     if (!loaded.suspension)
         loaded.suspension = Find("suspension", name.c_str());
+    if (!loaded.suspension)
+        loaded.suspension = Find("suspension", "default");
+    if (!loaded.suspension)
+        loaded.suspension = Find("suspension", "player");
     loaded.induction = Linked(loaded.pvehicle, "induction");
     if (!loaded.induction && loaded.engine)
         loaded.induction = Linked(loaded.engine, "induction");
@@ -457,6 +461,7 @@ enum StatShape {
     kShapeNumeric,
     kShapePairAverage,
     kShapeTripleX,
+    kShapeFlexible,
     kShapePeakTorque,
     kShapeBoolean,
 };
@@ -485,9 +490,9 @@ const TunableStat kChassisStats[] = {
 };
 
 const TunableStat kSuspensionStats[] = {
-    {"ride_height", "Ride height", "Ground clearance and body ride height", kCollectionSuspension | kCollectionPlayer, {"RIDE_HEIGHT", "RIDEHEIGHT"}, 0, kShapePairAverage, 0.5f},
-    {"spring_stiffness", "Spring stiffness", "Main coil spring rate", kCollectionSuspension, {"SPRING_STIFFNESS", "SPRINGSTIFFNESS"}, 0, kShapePairAverage, 25.0f},
-    {"shock_stiffness", "Shock stiffness", "Shock absorber damping rate", kCollectionSuspension, {"SHOCK_STIFFNESS", "SHOCKSTIFFNESS", "SHOCK_EXT_STIFFNESS"}, 0, kShapePairAverage, 2.0f},
+    {"ride_height", "Ride height", "Ground clearance and body ride height", kCollectionSuspension | kCollectionPlayer, {"RIDE_HEIGHT", "RIDEHEIGHT"}, 0, kShapeFlexible, 0.5f},
+    {"spring_stiffness", "Spring stiffness", "Main coil spring rate", kCollectionSuspension, {"SPRING_STIFFNESS", "SPRINGSTIFFNESS"}, 0, kShapeFlexible, 25.0f},
+    {"shock_stiffness", "Shock stiffness", "Shock absorber damping rate", kCollectionSuspension, {"SHOCK_STIFFNESS", "SHOCKSTIFFNESS", "SHOCK_EXT_STIFFNESS"}, 0, kShapeFlexible, 2.0f},
 };
 
 const TunableStat kHandlingStats[] = {
@@ -641,6 +646,11 @@ bool GetTunableStat(Vehicle &vehicle, const TunableStat &stat, float &out) {
             case kShapeTripleX:
                 found = GetTripleX(collection, attribute, out);
                 break;
+            case kShapeFlexible:
+                found = GetPairAverage(collection, attribute, out) ||
+                    GetNumeric(collection, attribute, stat.index, out) ||
+                    GetTripleX(collection, attribute, out);
+                break;
             case kShapeNumeric:
             case kShapeBoolean:
                 found = GetNumeric(collection, attribute, stat.index, out);
@@ -671,6 +681,11 @@ bool SetTunableStat(Vehicle &vehicle, const TunableStat &stat, float value) {
                 break;
             case kShapeTripleX:
                 written = SetTripleX(collection, attribute, value);
+                break;
+            case kShapeFlexible:
+                written = SetPairAverage(collection, attribute, value) ||
+                    SetNumeric(collection, attribute, stat.index, value) ||
+                    SetTripleX(collection, attribute, value);
                 break;
             case kShapeNumeric:
                 written = SetNumeric(collection, attribute, stat.index, value);
@@ -761,6 +776,9 @@ AppearanceSettings gAppearanceDefaults;
 AppearanceSettings gAppearance;
 AppearanceSettings gPendingAppearance;
 bool gAppearanceLoaded = false;
+float gPaintBodyColor[3] = {0.72f, 0.05f, 0.03f};
+float gPaintTintColor[4] = {0.08f, 0.10f, 0.13f, 0.65f};
+int gWindowTintPreset = 0;
 std::map<std::string, float> gTableRowHeights;
 IDirect3DDevice9 *gInitFailedDevice = nullptr;
 bool gInitFailureLogged = false;
@@ -1201,12 +1219,28 @@ bool SetMultiAttr(const char *collectionClass,
                 targets.push_back({collection, attribute, current});
         }
     }
-    if (targets.empty())
+    if (targets.empty()) {
+        char message[160] = {};
+        std::snprintf(message, sizeof(message),
+                      "No writable %s targets found", collectionClass);
+        RuntimeLog(message);
         return false;
-    for (const NumericTarget &target : targets) {
-        if (!SetNumeric(target.collection, target.attribute, 0, value))
-            return false;
     }
+    for (const NumericTarget &target : targets) {
+        if (!SetNumeric(target.collection, target.attribute, 0, value)) {
+            char message[192] = {};
+            std::snprintf(message, sizeof(message),
+                          "Write failed for %s attribute %s",
+                          collectionClass, target.attribute);
+            RuntimeLog(message);
+            return false;
+        }
+    }
+    char message[160] = {};
+    std::snprintf(message, sizeof(message),
+                  "Applied %zu %s attribute target(s)",
+                  targets.size(), collectionClass);
+    RuntimeLog(message);
     return true;
 }
 
@@ -1644,11 +1678,15 @@ void ApplyExternalStat(const ExternalStat &stat, StatEdit &edit,
     const float requested =
         asDelta ? current + edit.delta : edit.value;
     if (!stat.set(requested)) {
+        RuntimeLog((std::string(stat.label) +
+                    ": no writable target accepted value").c_str());
         SetStatus("The value could not be written safely.", true);
         return;
     }
     float applied = requested;
     stat.get(applied);
+    RuntimeLog((std::string(stat.label) +
+                ": readback write succeeded").c_str());
     edit.value = applied;
     char message[160];
     std::snprintf(message, sizeof(message), "%s updated to %.4f.",
@@ -1689,11 +1727,15 @@ void ApplyVehicleTunableStat(Vehicle &vehicle,
     const float requested =
         asDelta ? current + edit.delta : edit.value;
     if (!SetTunableStat(vehicle, stat, requested)) {
+        RuntimeLog((std::string(stat.label) +
+                    ": no linked collection accepted write").c_str());
         SetStatus("The value could not be written safely.", true);
         return;
     }
     float applied = requested;
     GetTunableStat(vehicle, stat, applied);
+    RuntimeLog((std::string(stat.label) +
+                ": linked collection readback succeeded").c_str());
     edit.value = applied;
     char message[160];
     std::snprintf(message, sizeof(message), "%s updated to %.4f.",
@@ -2670,6 +2712,71 @@ void DrawTrafficTab() {
         "attributes are applied to every matching loaded collection.");
 }
 
+void DrawPaintTab() {
+    ImGui::TextUnformatted("Paint and window tint");
+    ImGui::Separator();
+    ImGui::TextWrapped(
+        "The bundled SDK verifies RideInfo car-part slots for BasePaint and "
+        "WindowTint, but it does not expose a verified live player RideInfo "
+        "pointer, part-color material fields, or a refresh function. Static "
+        "pvehicle collections are not game-visible customization state.");
+    ImGui::Spacing();
+
+    ImGui::BeginGroup();
+    ImGui::TextUnformatted("Body paint preview");
+    ImGui::ColorPicker3(
+        "##body-paint", gPaintBodyColor,
+        ImGuiColorEditFlags_PickerHueWheel |
+        ImGuiColorEditFlags_DisplayRGB |
+        ImGuiColorEditFlags_NoSidePreview);
+    ImGui::ColorButton(
+        "Body color preview", ImVec4(
+            gPaintBodyColor[0], gPaintBodyColor[1],
+            gPaintBodyColor[2], 1.0f),
+        ImGuiColorEditFlags_NoTooltip, ImVec2(180.0f, 34.0f));
+    ImGui::EndGroup();
+
+    ImGui::SameLine();
+    ImGui::BeginGroup();
+    ImGui::TextUnformatted("Window tint preview");
+    const char *const presets[] = {
+        "Clear", "Light", "Medium", "Dark", "Custom"
+    };
+    ImGui::Combo(
+        "Tint preset", &gWindowTintPreset,
+        presets, sizeof(presets) / sizeof(presets[0]));
+    if (gWindowTintPreset < 4) {
+        const float alpha[] = {0.05f, 0.28f, 0.52f, 0.78f};
+        gPaintTintColor[3] = alpha[gWindowTintPreset];
+    }
+    ImGui::ColorEdit4(
+        "Tint color", gPaintTintColor,
+        ImGuiColorEditFlags_AlphaBar |
+        ImGuiColorEditFlags_DisplayRGB);
+    ImGui::EndGroup();
+
+    ImGui::BeginDisabled(true);
+    if (ImGui::Button("Apply live body paint"))
+        return;
+    ImGui::SameLine();
+    if (ImGui::Button("Apply live window tint"))
+        return;
+    ImGui::SameLine();
+    if (ImGui::Button("Reset live paint"))
+        return;
+    ImGui::EndDisabled();
+    ImGui::TextColored(
+        ImVec4(1.0f, 0.55f, 0.20f, 1.0f),
+        "Unavailable safely in the current SDK: the picker is preview-only "
+        "because no verified live RideInfo/material write target is exposed.");
+    ImGui::TextWrapped(
+        "Verified SDK evidence: BasePaint slot 76, WindowTint slot 135, "
+        "RideInfo::GetPart and SetRandomPaint exist. The CarPart structure "
+        "contains hashes/part IDs, not a safe RGB/ARGB material field, and "
+        "the active player's RideInfo pointer is not address-verified. "
+        "Applying guessed memory values could corrupt the live renderable.");
+}
+
 void DrawAppearanceTab() {
     ImGui::TextUnformatted("Appearance");
     ImGui::Separator();
@@ -2816,6 +2923,10 @@ void DrawOverlay() {
             }
             if (ImGui::BeginTabItem("Traffic")) {
                 DrawTrafficTab();
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("Paint")) {
+                DrawPaintTab();
                 ImGui::EndTabItem();
             }
             if (ImGui::BeginTabItem("Appearance")) {

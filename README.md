@@ -31,6 +31,9 @@ The overlay is rendered through the game's Direct3D 9 EndScene hook and contains
   shortcut chance, plus the existing force/release AI-control actions.
 - **Traffic** — density, SkipFE traffic toggle, street speed, and highway
   speed.
+- **Paint** — preview-only HSV body paint and window-tint picker. Live Apply is
+  explicitly disabled until the SDK exposes a verified active `RideInfo`
+  pointer and RGB/ARGB material representation.
 - **Appearance** — embedded Droid Sans font scale, key text/background/accent/
   border colors, apply/reset controls, and explicit geometry saving.
 - **About** — hotkey, category, reset, and shared-vault behavior notes.
@@ -57,6 +60,19 @@ Stat values live in the engine's attribute database:
 | Final gear | `transmission.FINAL_GEAR` |
 | Police health | `damagespecs.HIT_POINTS` |
 | Array values | Explicit indexes for transmission efficiency/ratio slots |
+
+Suspension values use the linked suspension collection and support both axle
+pair and scalar storage shapes. Every AI Racer control resolves only named
+`aivehicle` collections and logs how many writable targets were found or why
+the apply failed.
+
+## Paint limitation
+
+The SDK verifies `CarSlotId_BasePaint`, `CarSlotId_WindowTint`,
+`RideInfo::GetPart`, and `RideInfo::SetRandomPaint`, but `CarPart` stores part
+hashes/IDs rather than RGB/ARGB values and no verified live player `RideInfo`
+pointer is available. The Paint tab therefore provides a wheel/preset preview
+and clearly disables live Apply rather than writing guessed render memory.
 
 All writes are checked for readable/writable memory and finite values before
 mutation. Multi-point and bulk updates validate the complete target set first
