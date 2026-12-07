@@ -13,6 +13,13 @@ external source tree. Only the normal 32-bit Windows toolchain is external.
 | CMake source list | `stat_console/CMakeLists.txt` | `build/stat_console/Release/NFSMWStatConsole.asi` |
 | Plugin implementation | `stat_console/main.cpp` | compiled by both project surfaces |
 
+`stat_console/main.cpp` also owns the overlay's shared stat descriptors and UI
+categories. Its Player categories are Overview, Chassis, Suspension, Handling,
+Engine, Transmission, and Turbo; the other top-level tabs are Police, AI
+Racers, Traffic, and About. The descriptor layer maps each control to an SDK
+collection, attribute aliases, array index, numeric shape, edit step, and
+player scan baseline for reset.
+
 All project source and include paths are relative to `$(ProjectDir)` or
 `CMAKE_CURRENT_SOURCE_DIR`. The build does not read the original checkout,
 another repository, a global ImGui installation, or a package cache.

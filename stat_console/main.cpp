@@ -17,12 +17,15 @@
 #include <backends/imgui_impl_win32.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -31,16 +34,23 @@
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(
     HWND window, UINT message, WPARAM wParam, LPARAM lParam);
 
-NFSMW_PLUGIN_DECLARE("NFSMW Stat Console", "2.0.0", "darianmalachaithor-max")
+NFSMW_PLUGIN_DECLARE("NFSMW Stat Console", "2.1.0", "darianmalachaithor-max")
 
 namespace {
 
-constexpr int kTorqueCurvePoints = 9;
+constexpr int kTorqueCurvePoints = 12;
 constexpr float kEpsilon = 0.0001f;
+constexpr float kMaxSaneFloat = 100000.0f;
 
 struct AxlePair {
     float front;
     float rear;
+};
+
+struct TripleVec {
+    float x;
+    float y;
+    float z;
 };
 
 struct RefSpec {
@@ -56,6 +66,9 @@ struct Vehicle {
     nfsmw_Collection *tires = nullptr;
     nfsmw_Collection *transmission = nullptr;
     nfsmw_Collection *damage = nullptr;
+    nfsmw_Collection *chassis = nullptr;
+    nfsmw_Collection *suspension = nullptr;
+    nfsmw_Collection *induction = nullptr;
 };
 
 bool IsReadable(const void *pointer, size_t bytes) {
@@ -109,6 +122,19 @@ bool LoadVehicle(const std::string &name, Vehicle &vehicle) {
     loaded.tires = Linked(loaded.pvehicle, "tires");
     loaded.transmission = Linked(loaded.pvehicle, "transmission");
     loaded.damage = Linked(loaded.pvehicle, "damagespecs");
+    loaded.chassis = Linked(loaded.pvehicle, "chassis");
+    if (!loaded.chassis)
+        loaded.chassis = Linked(loaded.pvehicle, "ecar");
+    if (!loaded.chassis)
+        loaded.chassis = Find("chassis", name.c_str());
+    loaded.suspension = Linked(loaded.pvehicle, "suspension");
+    if (!loaded.suspension)
+        loaded.suspension = Find("suspension", name.c_str());
+    loaded.induction = Linked(loaded.pvehicle, "induction");
+    if (!loaded.induction && loaded.engine)
+        loaded.induction = Linked(loaded.engine, "induction");
+    if (!loaded.induction)
+        loaded.induction = Find("induction", name.c_str());
     vehicle = loaded;
     return true;
 }
@@ -232,6 +258,97 @@ bool SetScalar(nfsmw_Collection *collection, const char *attribute, float value)
     return true;
 }
 
+bool IsSane(float value) {
+    return std::isfinite(value) && std::fabs(value) <= kMaxSaneFloat;
+}
+
+bool GetNumeric(nfsmw_Collection *collection, const char *attribute,
+                int index, float &out) {
+    void *pointer = Attribute(collection, attribute, index);
+    if (!IsReadable(pointer, sizeof(float)))
+        return false;
+
+    const float floating = *static_cast<const float *>(pointer);
+    if (IsSane(floating)) {
+        out = floating;
+        return true;
+    }
+    const int32_t integer = *static_cast<const int32_t *>(pointer);
+    if (IsSane(static_cast<float>(integer))) {
+        out = static_cast<float>(integer);
+        return true;
+    }
+    return false;
+}
+
+bool SetNumeric(nfsmw_Collection *collection, const char *attribute,
+                int index, float value) {
+    if (!std::isfinite(value))
+        return false;
+    void *pointer = Attribute(collection, attribute, index);
+    if (!IsWritable(pointer, sizeof(float)))
+        return false;
+
+    const float currentFloat = *static_cast<const float *>(pointer);
+    if (IsSane(currentFloat)) {
+        *static_cast<float *>(pointer) = value;
+        return true;
+    }
+    const long rounded = std::lround(value);
+    if (rounded < INT32_MIN || rounded > INT32_MAX)
+        return false;
+    *static_cast<int32_t *>(pointer) = static_cast<int32_t>(rounded);
+    return true;
+}
+
+bool GetPairAverage(nfsmw_Collection *collection, const char *attribute,
+                    float &out) {
+    const AxlePair *pair = static_cast<const AxlePair *>(
+        Attribute(collection, attribute));
+    if (!IsReadable(pair, sizeof(AxlePair)) ||
+        !IsSane(pair->front) || !IsSane(pair->rear))
+        return false;
+    out = (pair->front + pair->rear) * 0.5f;
+    return IsSane(out);
+}
+
+bool SetPairAverage(nfsmw_Collection *collection, const char *attribute,
+                    float value) {
+    if (!IsSane(value))
+        return false;
+    AxlePair *pair = static_cast<AxlePair *>(Attribute(collection, attribute));
+    if (!IsWritable(pair, sizeof(AxlePair)) ||
+        !IsSane(pair->front) || !IsSane(pair->rear))
+        return false;
+    const float delta = value - (pair->front + pair->rear) * 0.5f;
+    const float front = pair->front + delta;
+    const float rear = pair->rear + delta;
+    if (!IsSane(front) || !IsSane(rear))
+        return false;
+    pair->front = front;
+    pair->rear = rear;
+    return true;
+}
+
+bool GetTripleX(nfsmw_Collection *collection, const char *attribute, float &out) {
+    const TripleVec *value = static_cast<const TripleVec *>(
+        Attribute(collection, attribute));
+    if (!IsReadable(value, sizeof(TripleVec)) || !IsSane(value->x))
+        return false;
+    out = value->x;
+    return true;
+}
+
+bool SetTripleX(nfsmw_Collection *collection, const char *attribute, float value) {
+    if (!IsSane(value))
+        return false;
+    TripleVec *triple = static_cast<TripleVec *>(Attribute(collection, attribute));
+    if (!IsWritable(triple, sizeof(TripleVec)) || !IsSane(triple->x))
+        return false;
+    triple->x = value;
+    return true;
+}
+
 struct Stat {
     const char *id;
     const char *label;
@@ -262,6 +379,119 @@ const Stat kStats[] = {
 
 constexpr size_t kStatCount = sizeof(kStats) / sizeof(kStats[0]);
 
+enum StatCollection {
+    kCollectionPlayer = 1 << 0,
+    kCollectionEngine = 1 << 1,
+    kCollectionTires = 1 << 2,
+    kCollectionTransmission = 1 << 3,
+    kCollectionChassis = 1 << 4,
+    kCollectionSuspension = 1 << 5,
+    kCollectionInduction = 1 << 6,
+    kCollectionDamage = 1 << 7,
+};
+
+enum StatShape {
+    kShapeNumeric,
+    kShapePairAverage,
+    kShapeTripleX,
+    kShapePeakTorque,
+    kShapeBoolean,
+};
+
+struct TunableStat {
+    const char *id;
+    const char *label;
+    const char *description;
+    unsigned collections;
+    std::initializer_list<const char *> attributes;
+    int index = 0;
+    StatShape shape = kShapeNumeric;
+    float step = 0.1f;
+};
+
+const TunableStat kChassisStats[] = {
+    {"aero_cg", "Aero CG", "Aerodynamic center of gravity", kCollectionChassis | kCollectionPlayer, {"AERO_CG", "AEROCG"}, 0, kShapeTripleX, 1.0f},
+    {"aero_coeff", "Aero coefficient", "Overall aerodynamic downforce coefficient", kCollectionChassis | kCollectionPlayer, {"AERO_COEFFICIENT", "AEROCOEF", "DOWNFORCE"}, 0, kShapeNumeric, 0.05f},
+    {"drag_coeff", "Drag coefficient", "High-speed aerodynamic drag", kCollectionChassis | kCollectionPlayer, {"DRAG_COEFFICIENT", "DRAGCOEF", "DRAG"}, 0, kShapeNumeric, 0.05f},
+    {"front_axle", "Front axle", "Front axle position / geometry", kCollectionChassis | kCollectionPlayer, {"FRONT_AXLE", "FRONTAXLE"}, 0, kShapePairAverage, 1.0f},
+    {"front_weight", "Front weight bias", "Front-to-rear weight distribution", kCollectionChassis | kCollectionPlayer, {"FRONT_WEIGHT_BIAS", "WEIGHT_BIAS", "FRONTWEIGHTBIAS"}, 0, kShapeNumeric, 1.0f},
+    {"render_motion", "Render motion", "Visual chassis/body motion value", kCollectionChassis | kCollectionPlayer, {"RENDER_MOTION", "RENDERMOTION"}, 0, kShapeNumeric, 0.05f},
+    {"track_width", "Track width", "Left-to-right wheel track width", kCollectionChassis | kCollectionPlayer, {"TRACK_WIDTH", "TRACKWIDTH"}, 0, kShapePairAverage, 1.0f},
+    {"wheelbase", "Wheelbase", "Front-to-rear axle distance", kCollectionChassis | kCollectionPlayer, {"WHEEL_BASE", "WHEELBASE"}, 0, kShapeNumeric, 1.0f},
+    {"mass", "Mass", "Vehicle body mass and impact inertia", kCollectionPlayer | kCollectionChassis, {"MASS", "mass"}, 0, kShapeNumeric, 5.0f},
+};
+
+const TunableStat kSuspensionStats[] = {
+    {"ride_height", "Ride height", "Ground clearance and body ride height", kCollectionSuspension | kCollectionPlayer, {"RIDE_HEIGHT", "RIDEHEIGHT"}, 0, kShapePairAverage, 0.5f},
+    {"spring_stiffness", "Spring stiffness", "Main coil spring rate", kCollectionSuspension, {"SPRING_STIFFNESS", "SPRINGSTIFFNESS"}, 0, kShapePairAverage, 25.0f},
+    {"shock_stiffness", "Shock stiffness", "Shock absorber damping rate", kCollectionSuspension, {"SHOCK_STIFFNESS", "SHOCKSTIFFNESS", "SHOCK_EXT_STIFFNESS"}, 0, kShapePairAverage, 2.0f},
+};
+
+const TunableStat kHandlingStats[] = {
+    {"aspect_ratio", "Aspect ratio", "Tire sidewall-to-width ratio", kCollectionTires, {"ASPECT_RATIO", "ASPECTRATIO"}, 0, kShapePairAverage, 1.0f},
+    {"dynamic_grip", "Dynamic grip", "Grip while sliding", kCollectionTires, {"DYNAMIC_GRIP", "DYNAMICGRIP"}, 0, kShapePairAverage, 0.25f},
+    {"grip_scale", "Grip scale", "Global tire grip multiplier", kCollectionTires, {"GRIP_SCALE", "GRIPSCALE"}, 0, kShapeNumeric, 0.05f},
+    {"rim_size", "Rim size", "Wheel rim diameter", kCollectionTires, {"RIM_SIZE", "RIMSIZE"}, 0, kShapePairAverage, 1.0f},
+    {"section_width", "Section width", "Tire tread section width", kCollectionTires, {"SECTION_WIDTH", "SECTIONWIDTH"}, 0, kShapePairAverage, 1.0f},
+    {"static_grip", "Static grip", "Grip before traction breaks", kCollectionTires, {"STATIC_GRIP", "STATICGRIP"}, 0, kShapePairAverage, 0.25f},
+    {"steering", "Steering", "Steering lock and turn-in sensitivity", kCollectionTires, {"STEERING", "steering"}, 0, kShapeNumeric, 0.05f},
+    {"yaw_control", "Yaw control", "Yaw stability and rotation control", kCollectionTires, {"YAW_CONTROL", "YAWCONTROL"}, 0, kShapeNumeric, 0.05f},
+    {"yaw_speed", "Yaw speed", "Rate of yaw rotation", kCollectionTires, {"YAW_SPEED", "YAWSPEED"}, 0, kShapeNumeric, 0.05f},
+};
+
+const TunableStat kEngineStats[] = {
+    {"engine_braking", "Engine braking", "Deceleration while off throttle", kCollectionEngine, {"ENGINE_BRAKING"}, 0, kShapeNumeric, 0.05f},
+    {"flywheel_mass", "Flywheel mass", "Engine RPM spin-up and decay", kCollectionEngine, {"FLYWHEEL_MASS"}, 0, kShapeNumeric, 1.0f},
+    {"idle", "Idle", "Idle engine RPM", kCollectionEngine, {"IDLE"}, 0, kShapeNumeric, 50.0f},
+    {"max_rpm", "Max RPM", "Maximum engine RPM", kCollectionEngine, {"MAX_RPM"}, 0, kShapeNumeric, 250.0f},
+    {"redline", "Redline", "Shift redline RPM", kCollectionEngine, {"RED_LINE"}, 0, kShapeNumeric, 250.0f},
+    {"speed_limiter", "Speed limiter", "Top-speed limiter threshold", kCollectionEngine, {"SPEED_LIMITER"}, 0, kShapeNumeric, 0.05f},
+    {"peak_torque", "Peak torque / acceleration", "Scales the complete torque curve", kCollectionEngine, {"TORQUE"}, 0, kShapePeakTorque, 5.0f},
+};
+
+const TunableStat kTransmissionStats[] = {
+    {"clutch_slip", "Clutch slip", "Clutch slip ratio under power", kCollectionTransmission, {"CLUTCH_SLIP"}, 0, kShapeNumeric, 0.1f},
+    {"differential", "Differential", "Differential lock and torque transfer", kCollectionTransmission, {"DIFFERENTIAL"}, 0, kShapeNumeric, 0.1f},
+    {"final_gear", "Final gear", "Final drive ratio", kCollectionTransmission, {"FINAL_GEAR"}, 0, kShapeNumeric, 0.1f},
+    {"gear_eff_0", "Gear efficiency 0", "Efficiency multiplier index 0", kCollectionTransmission, {"GEAR_EFFICIENCY"}, 0, kShapeNumeric, 0.1f},
+    {"gear_eff_1", "Gear efficiency 1", "Efficiency multiplier index 1", kCollectionTransmission, {"GEAR_EFFICIENCY"}, 1, kShapeNumeric, 0.1f},
+    {"gear_eff_2", "Gear efficiency 2", "Efficiency multiplier index 2", kCollectionTransmission, {"GEAR_EFFICIENCY"}, 2, kShapeNumeric, 0.1f},
+    {"gear_ratio_0", "Gear ratio 0", "Gear ratio index 0", kCollectionTransmission, {"GEAR_RATIO"}, 0, kShapeNumeric, 0.1f},
+    {"gear_ratio_1", "Gear ratio 1", "Gear ratio index 1", kCollectionTransmission, {"GEAR_RATIO"}, 1, kShapeNumeric, 0.1f},
+    {"gear_ratio_2", "Gear ratio 2", "Gear ratio index 2", kCollectionTransmission, {"GEAR_RATIO"}, 2, kShapeNumeric, 0.1f},
+    {"gear_ratio_3", "Gear ratio 3", "Gear ratio index 3", kCollectionTransmission, {"GEAR_RATIO"}, 3, kShapeNumeric, 0.1f},
+    {"gear_ratio_4", "Gear ratio 4", "Gear ratio index 4", kCollectionTransmission, {"GEAR_RATIO"}, 4, kShapeNumeric, 0.1f},
+    {"gear_ratio_5", "Gear ratio 5", "Gear ratio index 5", kCollectionTransmission, {"GEAR_RATIO"}, 5, kShapeNumeric, 0.1f},
+    {"gear_ratio_6", "Gear ratio 6", "Gear ratio index 6", kCollectionTransmission, {"GEAR_RATIO"}, 6, kShapeNumeric, 0.1f},
+    {"optimal_shift", "Optimal shift", "Target shift RPM / timing", kCollectionTransmission, {"OPTIMAL_SHIFT"}, 0, kShapeNumeric, 50.0f},
+    {"shift_speed", "Shift speed", "Gear shift duration and speed", kCollectionTransmission, {"SHIFT_SPEED"}, 0, kShapeNumeric, 0.02f},
+    {"torque_converter", "Torque converter", "Automatic converter coupling", kCollectionTransmission, {"TORQUE_CONVERTER"}, 0, kShapeNumeric, 0.1f},
+    {"torque_split", "Torque split", "Front/rear torque split", kCollectionTransmission, {"TORQUE_SPLIT"}, 0, kShapeNumeric, 0.1f},
+};
+
+const TunableStat kTurboStats[] = {
+    {"high_boost", "High boost", "High boost pressure multiplier", kCollectionInduction, {"HIGH_BOOST"}, 0, kShapeNumeric, 0.05f},
+    {"low_boost", "Low boost", "Low boost pressure multiplier", kCollectionInduction, {"LOW_BOOST"}, 0, kShapeNumeric, 0.05f},
+    {"psi", "PSI", "Peak boost pressure", kCollectionInduction, {"PSI"}, 0, kShapeNumeric, 0.5f},
+    {"spool", "Spool", "Turbine spool response / lag", kCollectionInduction, {"SPOOL"}, 0, kShapeNumeric, 0.05f},
+    {"spool_down", "Spool down time", "Boost decay time after throttle release", kCollectionInduction, {"SPOOL_TIME_DOWN"}, 0, kShapeNumeric, 0.05f},
+    {"spool_up", "Spool up time", "Boost build time", kCollectionInduction, {"SPOOL_TIME_UP"}, 0, kShapeNumeric, 0.05f},
+    {"vacuum", "Vacuum", "Intake vacuum at closed throttle", kCollectionInduction, {"VACUUM"}, 0, kShapeNumeric, 0.05f},
+};
+
+constexpr size_t kChassisStatCount =
+    sizeof(kChassisStats) / sizeof(kChassisStats[0]);
+constexpr size_t kSuspensionStatCount =
+    sizeof(kSuspensionStats) / sizeof(kSuspensionStats[0]);
+constexpr size_t kHandlingStatCount =
+    sizeof(kHandlingStats) / sizeof(kHandlingStats[0]);
+constexpr size_t kEngineStatCount =
+    sizeof(kEngineStats) / sizeof(kEngineStats[0]);
+constexpr size_t kTransmissionStatCount =
+    sizeof(kTransmissionStats) / sizeof(kTransmissionStats[0]);
+constexpr size_t kTurboStatCount =
+    sizeof(kTurboStats) / sizeof(kTurboStats[0]);
+
 const char *const kCopVehicles[] = {
     "copmidsize", "copsport", "copsporthench", "copsuv", "copsuvl",
     "copsuvpatrol", "copcross", "copgto", "copghost", "copsportghost",
@@ -270,9 +500,103 @@ const char *const kCopVehicles[] = {
 
 struct StatEdit {
     float value = 0.0f;
+    float original = 0.0f;
     float delta = 0.0f;
     bool available = false;
+    bool hasOriginal = false;
 };
+
+std::vector<nfsmw_Collection *> StatCollections(Vehicle &vehicle,
+                                                unsigned mask) {
+    std::vector<nfsmw_Collection *> collections;
+    collections.reserve(8);
+    const auto append = [&](unsigned flag, nfsmw_Collection *collection) {
+        if (!(mask & flag) || !collection)
+            return;
+        if (std::find(collections.begin(), collections.end(), collection) ==
+            collections.end())
+            collections.push_back(collection);
+    };
+    append(kCollectionPlayer, vehicle.pvehicle);
+    append(kCollectionEngine, vehicle.engine);
+    append(kCollectionTires, vehicle.tires);
+    append(kCollectionTransmission, vehicle.transmission);
+    append(kCollectionChassis, vehicle.chassis);
+    append(kCollectionSuspension, vehicle.suspension);
+    append(kCollectionInduction, vehicle.induction);
+    append(kCollectionDamage, vehicle.damage);
+    return collections;
+}
+
+bool GetTunableStat(Vehicle &vehicle, const TunableStat &stat, float &out) {
+    if (stat.shape == kShapePeakTorque)
+        return GetAcceleration(vehicle, out);
+
+    for (const char *attribute : stat.attributes) {
+        for (nfsmw_Collection *collection :
+             StatCollections(vehicle, stat.collections)) {
+            bool found = false;
+            switch (stat.shape) {
+            case kShapePairAverage:
+                found = GetPairAverage(collection, attribute, out);
+                break;
+            case kShapeTripleX:
+                found = GetTripleX(collection, attribute, out);
+                break;
+            case kShapeNumeric:
+            case kShapeBoolean:
+                found = GetNumeric(collection, attribute, stat.index, out);
+                break;
+            case kShapePeakTorque:
+                break;
+            }
+            if (found)
+                return true;
+        }
+    }
+    return false;
+}
+
+bool SetTunableStat(Vehicle &vehicle, const TunableStat &stat, float value) {
+    if (!IsSane(value))
+        return false;
+    if (stat.shape == kShapePeakTorque)
+        return SetAcceleration(vehicle, value);
+
+    for (const char *attribute : stat.attributes) {
+        for (nfsmw_Collection *collection :
+             StatCollections(vehicle, stat.collections)) {
+            bool written = false;
+            switch (stat.shape) {
+            case kShapePairAverage:
+                written = SetPairAverage(collection, attribute, value);
+                break;
+            case kShapeTripleX:
+                written = SetTripleX(collection, attribute, value);
+                break;
+            case kShapeNumeric:
+                written = SetNumeric(collection, attribute, stat.index, value);
+                break;
+            case kShapeBoolean:
+                written = SetNumeric(collection, attribute, stat.index,
+                                     value >= 0.5f ? 1.0f : 0.0f);
+                break;
+            case kShapePeakTorque:
+                break;
+            }
+            if (written)
+                return true;
+        }
+    }
+    return false;
+}
+
+std::array<StatEdit, kChassisStatCount> gChassisEdits;
+std::array<StatEdit, kSuspensionStatCount> gSuspensionEdits;
+std::array<StatEdit, kHandlingStatCount> gHandlingEdits;
+std::array<StatEdit, kEngineStatCount> gEngineEdits;
+std::array<StatEdit, kTransmissionStatCount> gTransmissionEdits;
+std::array<StatEdit, kTurboStatCount> gTurboEdits;
 
 struct StatusMessage {
     std::string text = "Press F11 to toggle the overlay.";
@@ -282,6 +606,7 @@ struct StatusMessage {
 Vehicle gPlayer;
 std::vector<Vehicle> gCops;
 StatEdit gPlayerEdits[kStatCount];
+StatEdit gBrakeEdit;
 char gVehicleName[128] = {};
 StatusMessage gStatus;
 float gCopMassDelta = 0.0f;
@@ -317,6 +642,81 @@ std::string VehicleNameFromGame() {
     return {};
 }
 
+size_t RefreshTunableEdits(const TunableStat *stats, size_t count,
+                           StatEdit *edits, bool captureOriginal) {
+    size_t available = 0;
+    for (size_t index = 0; index < count; ++index) {
+        StatEdit &edit = edits[index];
+        edit.available =
+            GetTunableStat(gPlayer, stats[index], edit.value);
+        if (edit.available) {
+            if (captureOriginal || !edit.hasOriginal)
+                edit.original = edit.value;
+            edit.hasOriginal = true;
+            ++available;
+        }
+        edit.delta = 0.0f;
+    }
+    return available;
+}
+
+void RefreshAllPlayerEdits(bool captureOriginal) {
+    RefreshTunableEdits(kChassisStats, kChassisStatCount,
+                        gChassisEdits.data(), captureOriginal);
+    RefreshTunableEdits(kSuspensionStats, kSuspensionStatCount,
+                        gSuspensionEdits.data(), captureOriginal);
+    RefreshTunableEdits(kHandlingStats, kHandlingStatCount,
+                        gHandlingEdits.data(), captureOriginal);
+    RefreshTunableEdits(kEngineStats, kEngineStatCount,
+                        gEngineEdits.data(), captureOriginal);
+    RefreshTunableEdits(kTransmissionStats, kTransmissionStatCount,
+                        gTransmissionEdits.data(), captureOriginal);
+    RefreshTunableEdits(kTurboStats, kTurboStatCount,
+                        gTurboEdits.data(), captureOriginal);
+}
+
+bool GetBrakes(Vehicle &vehicle, float &out) {
+    const char *const attributes[] = {
+        "BRAKES", "brakes", "BRAKE_STRENGTH", "MAX_BRAKE", "BRAKE"
+    };
+    nfsmw_Collection *collections[] = {
+        vehicle.tires, vehicle.pvehicle, vehicle.engine,
+        vehicle.transmission, vehicle.induction
+    };
+    for (const char *attribute : attributes) {
+        for (nfsmw_Collection *collection : collections) {
+            float value = 0.0f;
+            if (GetNumeric(collection, attribute, 0, value) &&
+                value >= 0.0f && value <= 500.0f) {
+                out = value;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool SetBrakes(Vehicle &vehicle, float value) {
+    if (!IsSane(value) || value < 0.0f)
+        return false;
+    const char *const attributes[] = {
+        "BRAKES", "brakes", "BRAKE_STRENGTH", "MAX_BRAKE", "BRAKE"
+    };
+    nfsmw_Collection *collections[] = {
+        vehicle.tires, vehicle.pvehicle, vehicle.engine,
+        vehicle.transmission, vehicle.induction
+    };
+    for (const char *attribute : attributes) {
+        for (nfsmw_Collection *collection : collections) {
+            float current = 0.0f;
+            if (GetNumeric(collection, attribute, 0, current) &&
+                current >= 0.0f && current <= 500.0f)
+                return SetNumeric(collection, attribute, 0, value);
+        }
+    }
+    return false;
+}
+
 bool ScanPlayer(const char *overrideName) {
     std::string name = overrideName ? overrideName : "";
     if (name.empty())
@@ -344,14 +744,28 @@ bool ScanPlayer(const char *overrideName) {
     for (size_t index = 0; index < kStatCount; ++index) {
         gPlayerEdits[index].available =
             kStats[index].get(gPlayer, gPlayerEdits[index].value);
+        if (gPlayerEdits[index].available) {
+            gPlayerEdits[index].original = gPlayerEdits[index].value;
+            gPlayerEdits[index].hasOriginal = true;
+        }
         gPlayerEdits[index].delta = 0.0f;
         available += gPlayerEdits[index].available ? 1 : 0;
     }
+    RefreshAllPlayerEdits(true);
+    gBrakeEdit.available = GetBrakes(gPlayer, gBrakeEdit.value);
+    if (gBrakeEdit.available) {
+        gBrakeEdit.original = gBrakeEdit.value;
+        gBrakeEdit.hasOriginal = true;
+    }
+    gBrakeEdit.delta = 0.0f;
+    constexpr size_t total = kChassisStatCount + kSuspensionStatCount +
+        kHandlingStatCount + kEngineStatCount + kTransmissionStatCount +
+        kTurboStatCount;
 
     char message[192];
     std::snprintf(message, sizeof(message),
-                  "Loaded %s (%d of %d stats available).",
-                  name.c_str(), available, static_cast<int>(kStatCount));
+                  "Loaded %s. %d quick controls and %d categorized stats indexed.",
+                  name.c_str(), available, static_cast<int>(total));
     SetStatus(message);
     return true;
 }
@@ -396,6 +810,442 @@ void ApplyPlayerStat(size_t index, bool asDelta) {
     SetStatus(message);
 }
 
+bool GetMultiAttr(const char *collectionClass,
+                  std::initializer_list<const char *> collectionNames,
+                  std::initializer_list<const char *> attributes,
+                  float &out) {
+    for (const char *collectionName : collectionNames) {
+        nfsmw_Collection *collection =
+            Find(collectionClass, collectionName);
+        if (!collection)
+            continue;
+        for (const char *attribute : attributes) {
+            float value = 0.0f;
+            if (GetNumeric(collection, attribute, 0, value)) {
+                out = value;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+struct NumericTarget {
+    nfsmw_Collection *collection;
+    const char *attribute;
+    float current;
+};
+
+bool SetMultiAttr(const char *collectionClass,
+                  std::initializer_list<const char *> collectionNames,
+                  std::initializer_list<const char *> attributes,
+                  float value) {
+    if (!IsSane(value))
+        return false;
+    std::vector<NumericTarget> targets;
+    std::unordered_set<void *> uniquePointers;
+    for (const char *collectionName : collectionNames) {
+        nfsmw_Collection *collection =
+            Find(collectionClass, collectionName);
+        if (!collection)
+            continue;
+        for (const char *attribute : attributes) {
+            float current = 0.0f;
+            void *pointer = Attribute(collection, attribute);
+            if (!GetNumeric(collection, attribute, 0, current) ||
+                !IsWritable(pointer, sizeof(float)))
+                continue;
+            if (uniquePointers.insert(pointer).second)
+                targets.push_back({collection, attribute, current});
+        }
+    }
+    if (targets.empty())
+        return false;
+    for (const NumericTarget &target : targets) {
+        if (!SetNumeric(target.collection, target.attribute, 0, value))
+            return false;
+    }
+    return true;
+}
+
+template <size_t N>
+bool GetMultiAttr(const char *collectionClass,
+                  const char *const (&collectionNames)[N],
+                  std::initializer_list<const char *> attributes,
+                  float &out) {
+    for (const char *collectionName : collectionNames) {
+        if (GetMultiAttr(collectionClass, {collectionName},
+                         attributes, out))
+            return true;
+    }
+    return false;
+}
+
+template <size_t N>
+bool SetMultiAttr(const char *collectionClass,
+                  const char *const (&collectionNames)[N],
+                  std::initializer_list<const char *> attributes,
+                  float value) {
+    bool any = false;
+    for (const char *collectionName : collectionNames)
+        any = SetMultiAttr(collectionClass, {collectionName},
+                           attributes, value) || any;
+    return any;
+}
+
+bool GetCopScalar(const char *attribute, bool damage, float &out) {
+    for (Vehicle &cop : gCops) {
+        nfsmw_Collection *collection = damage ? cop.damage : cop.pvehicle;
+        if (GetNumeric(collection, attribute, 0, out))
+            return true;
+    }
+    return false;
+}
+
+bool SetAllCopScalar(const char *const *attributes, size_t count,
+                     bool damage, float value) {
+    if (!IsSane(value))
+        return false;
+    std::vector<NumericTarget> targets;
+    std::unordered_set<void *> uniquePointers;
+    for (Vehicle &cop : gCops) {
+        nfsmw_Collection *collection = damage ? cop.damage : cop.pvehicle;
+        for (size_t index = 0; index < count; ++index) {
+            float current = 0.0f;
+            void *pointer = Attribute(collection, attributes[index]);
+            if (!GetNumeric(collection, attributes[index], 0, current) ||
+                !IsWritable(pointer, sizeof(float)))
+                continue;
+            if (uniquePointers.insert(pointer).second)
+                targets.push_back({collection, attributes[index], current});
+        }
+    }
+    if (targets.empty())
+        return false;
+    for (const NumericTarget &target : targets) {
+        if (!SetNumeric(target.collection, target.attribute, 0, value))
+            return false;
+    }
+    return true;
+}
+
+const char *const kHeatCollections[] = {
+    "heatlevel1", "heatlevel2", "heatlevel3", "heatlevel4",
+    "heatlevel5", "heatlevel6", "heatlevel7", "default"
+};
+const char *const kAiCollections[] = {
+    "default", "racer", "boss", "drag", "sprint", "circuit",
+    "catchup", "cops", "cop", "traffic"
+};
+const char *const kTrafficCollections[] = {
+    "default", "traffic", "city", "highway", "coastal", "college",
+    "low", "medium", "high", "pattern0", "pattern1"
+};
+
+bool GetGlobalFloat(uintptr_t address, float &out) {
+    const float *value = reinterpret_cast<const float *>(address);
+    if (!IsReadable(value, sizeof(float)) || !IsSane(*value))
+        return false;
+    out = *value;
+    return true;
+}
+
+bool SetGlobalFloat(uintptr_t address, float value) {
+    float *pointer = reinterpret_cast<float *>(address);
+    if (!IsWritable(pointer, sizeof(float)) || !IsSane(value))
+        return false;
+    *pointer = value;
+    return true;
+}
+
+bool GetGlobalBool(uintptr_t address, float &out) {
+    const uint8_t *value = reinterpret_cast<const uint8_t *>(address);
+    if (!IsReadable(value, sizeof(uint8_t)))
+        return false;
+    out = *value ? 1.0f : 0.0f;
+    return true;
+}
+
+bool SetGlobalBool(uintptr_t address, float value) {
+    uint8_t *pointer = reinterpret_cast<uint8_t *>(address);
+    if (!IsWritable(pointer, sizeof(uint8_t)) || !std::isfinite(value))
+        return false;
+    *pointer = value >= 0.5f ? 1 : 0;
+    return true;
+}
+
+struct ExternalStat {
+    const char *id;
+    const char *label;
+    const char *description;
+    bool (*get)(float &);
+    bool (*set)(float);
+    float step;
+    bool isBoolean = false;
+};
+
+bool GetCopMass(float &out) {
+    return GetCopScalar("MASS", false, out);
+}
+bool SetCopMass(float value) {
+    const char *attributes[] = {"MASS"};
+    return SetAllCopScalar(attributes, 1, false, value);
+}
+bool GetCopHealth(float &out) {
+    return GetCopScalar("HIT_POINTS", true, out);
+}
+bool SetCopHealth(float value) {
+    const char *attributes[] = {"HIT_POINTS"};
+    return SetAllCopScalar(attributes, 1, true, value);
+}
+bool GetCopDamageMult(float &out) {
+    if (GetMultiAttr("damagespecs",
+            {"default", "cops", "cop"}, {
+                "damageMultiplier", "DAMAGE_MULTIPLIER", "DamageMultiplier"
+            }, out))
+        return true;
+    const char *attributes[] = {
+        "damageMultiplier", "DAMAGE_MULTIPLIER", "DamageMultiplier"
+    };
+    for (Vehicle &cop : gCops) {
+        for (const char *attribute : attributes)
+            if (GetNumeric(cop.damage, attribute, 0, out))
+                return true;
+    }
+    return false;
+}
+bool SetCopDamageMult(float value) {
+    bool any = SetMultiAttr("damagespecs",
+        {"default", "cops", "cop"}, {
+            "damageMultiplier", "DAMAGE_MULTIPLIER", "DamageMultiplier"
+        }, value);
+    const char *attributes[] = {
+        "damageMultiplier", "DAMAGE_MULTIPLIER", "DamageMultiplier"
+    };
+    return SetAllCopScalar(attributes, 3, true, value) || any;
+}
+bool GetCopRamMult(float &out) {
+    for (const char *name : kAiCollections) {
+        if (nfsmw_Collection *collection = Find("aivehicle", name)) {
+            if (GetNumeric(collection, "forceMultiplier", 0, out) ||
+                GetNumeric(collection, "FORCE_MULTIPLIER", 0, out) ||
+                GetNumeric(collection, "ForceMultiplier", 0, out) ||
+                GetNumeric(collection, "RAM_FORCE_MULT", 0, out))
+                return true;
+        }
+    }
+    const char *attributes[] = {"forceMultiplier", "FORCE_MULTIPLIER"};
+    for (Vehicle &cop : gCops) {
+        for (const char *attribute : attributes)
+            if (GetNumeric(cop.pvehicle, attribute, 0, out))
+                return true;
+    }
+    return false;
+}
+bool SetCopRamMult(float value) {
+    bool any = false;
+    for (const char *name : kAiCollections)
+        any = SetMultiAttr("aivehicle", {name},
+            {"forceMultiplier", "FORCE_MULTIPLIER",
+             "ForceMultiplier", "RAM_FORCE_MULT"}, value) || any;
+    const char *attributes[] = {"forceMultiplier", "FORCE_MULTIPLIER"};
+    return SetAllCopScalar(attributes, 2, false, value) || any;
+}
+bool GetMaxHeat(float &out) {
+    return GetMultiAttr("heattable",
+        {kHeatCollections[0], kHeatCollections[1], kHeatCollections[2],
+         kHeatCollections[3], kHeatCollections[4], kHeatCollections[5],
+         kHeatCollections[6], kHeatCollections[7]},
+        {"MaxHeatLevel", "MAX_HEAT_LEVEL", "maxHeatLevel", "MaxHeat"}, out);
+}
+bool SetMaxHeat(float value) {
+    bool any = false;
+    for (const char *name : kHeatCollections)
+        any = SetMultiAttr("heattable", {name},
+            {"MaxHeatLevel", "MAX_HEAT_LEVEL", "maxHeatLevel", "MaxHeat"},
+            value) || any;
+    return any;
+}
+bool GetCopRespawn(float &out) {
+    for (const char *name : kHeatCollections) {
+        if (nfsmw_Collection *collection = Find("heattable", name)) {
+            if (GetNumeric(collection, "RESPAWN_TIME", 0, out) ||
+                GetNumeric(collection, "RespawnTime", 0, out) ||
+                GetNumeric(collection, "respawnTime", 0, out) ||
+                GetNumeric(collection, "COP_RESPAWN_TIME", 0, out))
+                return true;
+        }
+    }
+    return GetMultiAttr("aivehicle", kAiCollections,
+        {"RESPAWN_TIME", "RespawnTime"}, out);
+}
+bool SetCopRespawn(float value) {
+    bool any = false;
+    for (const char *name : kHeatCollections)
+        any = SetMultiAttr("heattable", {name},
+            {"RESPAWN_TIME", "RespawnTime",
+             "respawnTime", "COP_RESPAWN_TIME"}, value) || any;
+    for (const char *name : kAiCollections)
+        any = SetMultiAttr("aivehicle", {name},
+            {"RESPAWN_TIME", "RespawnTime"}, value) || any;
+    return any;
+}
+
+const ExternalStat kPoliceStats[] = {
+    {"cop_mass", "Cop mass", "Changes police vehicle mass", GetCopMass, SetCopMass, 5.0f},
+    {"cop_health", "Cop health", "Changes police hit points", GetCopHealth, SetCopHealth, 0.05f},
+    {"cop_damage", "Cop damage multiplier", "Scales police damage attributes", GetCopDamageMult, SetCopDamageMult, 0.1f},
+    {"cop_ram", "Cop ram force multiplier", "Scales ram force without changing mass", GetCopRamMult, SetCopRamMult, 0.1f},
+    {"max_heat", "Max heat level", "Maximum pursuit heat level", GetMaxHeat, SetMaxHeat, 1.0f},
+    {"cop_respawn", "Cop respawn time", "Police respawn delay", GetCopRespawn, SetCopRespawn, 1.0f},
+    {"disable_cops", "Disable cops", "SkipFE police spawn toggle",
+        [](float &out) { return GetGlobalBool(NFSMW_GLOBAL_SkipFEDisableCops, out); },
+        [](float value) { return SetGlobalBool(NFSMW_GLOBAL_SkipFEDisableCops, value); },
+        1.0f, true},
+};
+
+bool GetTrafficDensity(float &out) {
+    if (GetGlobalFloat(NFSMW_GLOBAL_SkipFETrafficDensity, out))
+        return true;
+    return GetMultiAttr("trafficpattern", kTrafficCollections,
+        {"TRAFFIC_DENSITY", "TrafficDensity", "density",
+         "DENSITY", "MAX_TRAFFIC_COUNT"}, out);
+}
+bool SetTrafficDensity(float value) {
+    bool any = SetGlobalFloat(
+        NFSMW_GLOBAL_SkipFETrafficDensity, value);
+    for (const char *name : kTrafficCollections)
+        any = SetMultiAttr("trafficpattern", {name},
+            {"TRAFFIC_DENSITY", "TrafficDensity", "density",
+             "DENSITY", "MAX_TRAFFIC_COUNT"}, value) || any;
+    return any;
+}
+bool GetStreetSpeed(float &out) {
+    return GetMultiAttr("trafficpattern", kTrafficCollections,
+        {"SpeedStreet", "SPEED_STREET", "speedStreet", "STREET_SPEED"}, out);
+}
+bool SetStreetSpeed(float value) {
+    bool any = false;
+    for (const char *name : kTrafficCollections)
+        any = SetMultiAttr("trafficpattern", {name},
+            {"SpeedStreet", "SPEED_STREET",
+             "speedStreet", "STREET_SPEED"}, value) || any;
+    return any;
+}
+bool GetHighwaySpeed(float &out) {
+    return GetMultiAttr("trafficpattern", kTrafficCollections,
+        {"SpeedHighway", "SPEED_HIGHWAY",
+         "speedHighway", "HIGHWAY_SPEED"}, out);
+}
+bool SetHighwaySpeed(float value) {
+    bool any = false;
+    for (const char *name : kTrafficCollections)
+        any = SetMultiAttr("trafficpattern", {name},
+            {"SpeedHighway", "SPEED_HIGHWAY",
+             "speedHighway", "HIGHWAY_SPEED"}, value) || any;
+    return any;
+}
+
+const ExternalStat kTrafficStats[] = {
+    {"traffic_density", "Traffic density", "Overall civilian traffic count", GetTrafficDensity, SetTrafficDensity, 0.25f},
+    {"disable_traffic", "Disable traffic", "SkipFE civilian spawn toggle",
+        [](float &out) { return GetGlobalBool(NFSMW_GLOBAL_SkipFEDisableTraffic, out); },
+        [](float value) { return SetGlobalBool(NFSMW_GLOBAL_SkipFEDisableTraffic, value); },
+        1.0f, true},
+    {"street_speed", "Street speed", "Civilian target speed on streets", GetStreetSpeed, SetStreetSpeed, 2.0f},
+    {"highway_speed", "Highway speed", "Civilian target speed on highways", GetHighwaySpeed, SetHighwaySpeed, 2.0f},
+};
+
+bool GetAiCatchup(float &out) {
+    return GetMultiAttr("aivehicle", kAiCollections,
+        {"CatchUp", "CATCH_UP"}, out);
+}
+bool SetAiCatchup(float value) {
+    bool any = false;
+    for (const char *name : kAiCollections)
+        any = SetMultiAttr("aivehicle", {name},
+            {"CatchUp", "CATCH_UP"}, value) || any;
+    return any;
+}
+bool GetAiCatchupIntegral(float &out) {
+    return GetMultiAttr("aivehicle", kAiCollections,
+        {"CatchUpIntegral", "CATCH_UP_INTEGRAL"}, out);
+}
+bool SetAiCatchupIntegral(float value) {
+    bool any = false;
+    for (const char *name : kAiCollections)
+        any = SetMultiAttr("aivehicle", {name},
+            {"CatchUpIntegral", "CATCH_UP_INTEGRAL"}, value) || any;
+    return any;
+}
+bool GetAiCatchupDerivative(float &out) {
+    return GetMultiAttr("aivehicle", kAiCollections,
+        {"CatchUpDerivative", "CATCH_UP_DERIVATIVE"}, out);
+}
+bool SetAiCatchupDerivative(float value) {
+    bool any = false;
+    for (const char *name : kAiCollections)
+        any = SetMultiAttr("aivehicle", {name},
+            {"CatchUpDerivative", "CATCH_UP_DERIVATIVE"}, value) || any;
+    return any;
+}
+bool GetAiCatchupSpread(float &out) {
+    return GetMultiAttr("aivehicle", kAiCollections,
+        {"CatchUpSpread", "CATCH_UP_SPREAD"}, out);
+}
+bool SetAiCatchupSpread(float value) {
+    bool any = false;
+    for (const char *name : kAiCollections)
+        any = SetMultiAttr("aivehicle", {name},
+            {"CatchUpSpread", "CATCH_UP_SPREAD"}, value) || any;
+    return any;
+}
+bool GetAiShortcutMax(float &out) {
+    return GetMultiAttr("aivehicle", kAiCollections,
+        {"ShortcutMaxChance", "SHORTCUT_MAX_CHANCE"}, out);
+}
+bool SetAiShortcutMax(float value) {
+    bool any = false;
+    for (const char *name : kAiCollections)
+        any = SetMultiAttr("aivehicle", {name},
+            {"ShortcutMaxChance", "SHORTCUT_MAX_CHANCE"}, value) || any;
+    return any;
+}
+bool GetAiShortcutMin(float &out) {
+    return GetMultiAttr("aivehicle", kAiCollections,
+        {"ShortcutMinChance", "SHORTCUT_MIN_CHANCE"}, out);
+}
+bool SetAiShortcutMin(float value) {
+    bool any = false;
+    for (const char *name : kAiCollections)
+        any = SetMultiAttr("aivehicle", {name},
+            {"ShortcutMinChance", "SHORTCUT_MIN_CHANCE"}, value) || any;
+    return any;
+}
+
+const ExternalStat kAiRacerStats[] = {
+    {"ai_catchup", "AI catchup gain", "Catch-up response strength", GetAiCatchup, SetAiCatchup, 0.05f},
+    {"ai_integral", "AI catchup integral", "Accumulated catch-up correction", GetAiCatchupIntegral, SetAiCatchupIntegral, 0.05f},
+    {"ai_derivative", "AI catchup derivative", "Damping of catch-up swings", GetAiCatchupDerivative, SetAiCatchupDerivative, 0.05f},
+    {"ai_spread", "AI catchup spread", "Distance spread before correction", GetAiCatchupSpread, SetAiCatchupSpread, 0.05f},
+    {"ai_shortcut_max", "AI shortcut max chance", "Maximum shortcut probability", GetAiShortcutMax, SetAiShortcutMax, 0.05f},
+    {"ai_shortcut_min", "AI shortcut min chance", "Minimum shortcut probability", GetAiShortcutMin, SetAiShortcutMin, 0.05f},
+};
+
+constexpr size_t kPoliceStatCount =
+    sizeof(kPoliceStats) / sizeof(kPoliceStats[0]);
+constexpr size_t kTrafficStatCount =
+    sizeof(kTrafficStats) / sizeof(kTrafficStats[0]);
+constexpr size_t kAiRacerStatCount =
+    sizeof(kAiRacerStats) / sizeof(kAiRacerStats[0]);
+
+std::array<StatEdit, kPoliceStatCount> gPoliceEdits;
+std::array<StatEdit, kTrafficStatCount> gTrafficEdits;
+std::array<StatEdit, kAiRacerStatCount> gAiRacerEdits;
+
+void RefreshExternalEdits(const ExternalStat *stats, size_t count,
+                          StatEdit *edits, bool captureOriginal);
+
 void ScanPolice() {
     std::vector<Vehicle> found;
     for (const char *name : kCopVehicles) {
@@ -411,6 +1261,8 @@ void ScanPolice() {
     }
 
     gCops.swap(found);
+    RefreshExternalEdits(kPoliceStats, kPoliceStatCount,
+                         gPoliceEdits.data(), true);
     char message[128];
     std::snprintf(message, sizeof(message),
                   "Loaded %zu police vehicle collections.",
@@ -464,6 +1316,90 @@ void ApplyPoliceDelta(bool health, float delta) {
                   "Updated %s on %zu unique police collections.",
                   health ? "health" : "mass", pointers.size());
     SetStatus(message);
+}
+
+void RefreshExternalEdits(const ExternalStat *stats, size_t count,
+                          StatEdit *edits, bool captureOriginal) {
+    for (size_t index = 0; index < count; ++index) {
+        StatEdit &edit = edits[index];
+        edit.available = stats[index].get(edit.value);
+        if (edit.available) {
+            if (captureOriginal || !edit.hasOriginal)
+                edit.original = edit.value;
+            edit.hasOriginal = true;
+        }
+        edit.delta = 0.0f;
+    }
+}
+
+void ApplyExternalStat(const ExternalStat &stat, StatEdit &edit,
+                       bool asDelta) {
+    if (!edit.available) {
+        SetStatus("That value is unavailable in the loaded vault.", true);
+        return;
+    }
+    float current = 0.0f;
+    if (!stat.get(current)) {
+        SetStatus("The value could no longer be read safely.", true);
+        return;
+    }
+    const float requested =
+        asDelta ? current + edit.delta : edit.value;
+    if (!stat.set(requested)) {
+        SetStatus("The value could not be written safely.", true);
+        return;
+    }
+    float applied = requested;
+    stat.get(applied);
+    edit.value = applied;
+    char message[160];
+    std::snprintf(message, sizeof(message), "%s updated to %.4f.",
+                  stat.label, applied);
+    SetStatus(message);
+}
+
+void ApplyTunableStat(const TunableStat &stat, StatEdit &edit,
+                      bool asDelta) {
+    if (!gPlayer.pvehicle) {
+        SetStatus("Scan a player vehicle first.", true);
+        return;
+    }
+    if (!edit.available) {
+        SetStatus("That value is unavailable in the selected vehicle.", true);
+        return;
+    }
+    float current = 0.0f;
+    if (!GetTunableStat(gPlayer, stat, current)) {
+        SetStatus("The value could no longer be read safely.", true);
+        return;
+    }
+    const float requested =
+        asDelta ? current + edit.delta : edit.value;
+    if (!SetTunableStat(gPlayer, stat, requested)) {
+        SetStatus("The value could not be written safely.", true);
+        return;
+    }
+    float applied = requested;
+    GetTunableStat(gPlayer, stat, applied);
+    edit.value = applied;
+    char message[160];
+    std::snprintf(message, sizeof(message), "%s updated to %.4f.",
+                  stat.label, applied);
+    SetStatus(message);
+}
+
+void ResetTunableStat(const TunableStat &stat, StatEdit &edit) {
+    if (!edit.hasOriginal) {
+        SetStatus("No scan baseline is available for that value.", true);
+        return;
+    }
+    if (!SetTunableStat(gPlayer, stat, edit.original)) {
+        SetStatus("The value could not be restored safely.", true);
+        return;
+    }
+    edit.value = edit.original;
+    edit.delta = 0.0f;
+    SetStatus(std::string(stat.label) + " restored to its scan value.");
 }
 
 bool ApplyWorldSettings() {
@@ -612,6 +1548,127 @@ void PollHotkey() {
     gF11Down = down;
 }
 
+void DrawTunableTable(const char *tableId,
+                      const TunableStat *stats, size_t count,
+                      StatEdit *edits) {
+    if (ImGui::BeginTable(tableId, 4,
+                          ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV |
+                          ImGuiTableFlags_SizingStretchProp)) {
+        ImGui::TableSetupColumn("Stat",
+            ImGuiTableColumnFlags_WidthFixed, 185.0f);
+        ImGui::TableSetupColumn("Value");
+        ImGui::TableSetupColumn("Delta");
+        ImGui::TableSetupColumn("Actions",
+            ImGuiTableColumnFlags_WidthFixed, 190.0f);
+        ImGui::TableHeadersRow();
+
+        for (size_t index = 0; index < count; ++index) {
+            StatEdit &edit = edits[index];
+            const TunableStat &stat = stats[index];
+            ImGui::PushID(static_cast<int>(index));
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::TextUnformatted(stat.label);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("%s", stat.description);
+            ImGui::TableSetColumnIndex(1);
+            ImGui::BeginDisabled(!edit.available);
+            ImGui::PushItemWidth(-1.0f);
+            ImGui::InputFloat("##value", &edit.value, 0.0f, 0.0f, "%.4f");
+            ImGui::TableSetColumnIndex(2);
+            ImGui::InputFloat("##delta", &edit.delta, 0.0f, 0.0f, "%.4f");
+            ImGui::PopItemWidth();
+            ImGui::TableSetColumnIndex(3);
+            if (ImGui::Button("Set"))
+                ApplyTunableStat(stat, edit, false);
+            ImGui::SameLine();
+            if (ImGui::Button("Add"))
+                ApplyTunableStat(stat, edit, true);
+            ImGui::SameLine();
+            if (ImGui::Button("Reset"))
+                ResetTunableStat(stat, edit);
+            ImGui::EndDisabled();
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+    }
+}
+
+void DrawOverviewTable() {
+    if (ImGui::BeginTable("quick_player_stats", 4,
+                          ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV |
+                          ImGuiTableFlags_SizingStretchProp)) {
+        ImGui::TableSetupColumn("Quick stat",
+            ImGuiTableColumnFlags_WidthFixed, 190.0f);
+        ImGui::TableSetupColumn("Value");
+        ImGui::TableSetupColumn("Delta");
+        ImGui::TableSetupColumn("Actions",
+            ImGuiTableColumnFlags_WidthFixed, 150.0f);
+        ImGui::TableHeadersRow();
+        for (size_t index = 0; index < kStatCount; ++index) {
+            StatEdit &edit = gPlayerEdits[index];
+            ImGui::PushID(static_cast<int>(index));
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::TextUnformatted(kStats[index].label);
+            ImGui::TableSetColumnIndex(1);
+            ImGui::BeginDisabled(!edit.available);
+            ImGui::PushItemWidth(-1.0f);
+            ImGui::InputFloat("##value", &edit.value, 0.0f, 0.0f, "%.4f");
+            ImGui::TableSetColumnIndex(2);
+            ImGui::InputFloat("##delta", &edit.delta, 0.0f, 0.0f, "%.4f");
+            ImGui::PopItemWidth();
+            ImGui::TableSetColumnIndex(3);
+            if (ImGui::Button("Set"))
+                ApplyPlayerStat(index, false);
+            ImGui::SameLine();
+            if (ImGui::Button("Add"))
+                ApplyPlayerStat(index, true);
+            ImGui::EndDisabled();
+            ImGui::PopID();
+        }
+
+        ImGui::PushID("brakes");
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(0);
+        ImGui::TextUnformatted("Braking strength");
+        ImGui::TableSetColumnIndex(1);
+        ImGui::BeginDisabled(!gBrakeEdit.available);
+        ImGui::PushItemWidth(-1.0f);
+        ImGui::InputFloat("##value", &gBrakeEdit.value, 0.0f, 0.0f, "%.4f");
+        ImGui::TableSetColumnIndex(2);
+        ImGui::InputFloat("##delta", &gBrakeEdit.delta, 0.0f, 0.0f, "%.4f");
+        ImGui::PopItemWidth();
+        ImGui::TableSetColumnIndex(3);
+        if (ImGui::Button("Set")) {
+            if (SetBrakes(gPlayer, gBrakeEdit.value)) {
+                GetBrakes(gPlayer, gBrakeEdit.value);
+                SetStatus("Braking strength updated.");
+            } else {
+                SetStatus("Braking strength could not be written safely.", true);
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Add")) {
+            float current = 0.0f;
+            if (!GetBrakes(gPlayer, current) ||
+                !SetBrakes(gPlayer, current + gBrakeEdit.delta)) {
+                SetStatus("Braking strength could not be updated.", true);
+            } else {
+                GetBrakes(gPlayer, gBrakeEdit.value);
+                SetStatus("Braking strength delta applied.");
+            }
+        }
+        ImGui::EndDisabled();
+        ImGui::PopID();
+        ImGui::EndTable();
+    }
+    ImGui::TextWrapped(
+        "Quick controls retain the original mass, acceleration, grip, steering, "
+        "final-gear, and braking workflow. Detailed category tabs expose the "
+        "complete reference stat set.");
+}
+
 void DrawPlayerTab() {
     ImGui::TextUnformatted("Player vehicle");
     ImGui::Separator();
@@ -623,74 +1680,141 @@ void DrawPlayerTab() {
     ImGui::SameLine();
     if (ImGui::Button("Detect"))
         ScanPlayer(nullptr);
-    ImGui::TextWrapped(
-        "The automatic name is available only with SkipFE. Normal play may "
-        "require a known collection name such as bmwm3gtre46.");
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!gPlayer.pvehicle);
+    if (ImGui::Button("Reload values"))
+        RefreshAllPlayerEdits(false);
+    ImGui::EndDisabled();
 
-    ImGui::Spacing();
+    ImGui::TextWrapped(
+        "Automatic detection uses SkipFE. Normal play can enter a known vault "
+        "collection such as bmwm3gtre46. Reset uses values captured at scan.");
     if (!gPlayer.pvehicle) {
         ImGui::TextDisabled("No vehicle loaded.");
         return;
     }
-
     ImGui::Text("Loaded: %s", gPlayer.name.c_str());
-    if (ImGui::BeginTable("player_stats", 4,
+
+    if (ImGui::BeginTabBar("player_categories")) {
+        if (ImGui::BeginTabItem("Overview")) {
+            DrawOverviewTable();
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Chassis")) {
+            DrawTunableTable("chassis_stats", kChassisStats,
+                             kChassisStatCount, gChassisEdits.data());
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Suspension")) {
+            DrawTunableTable("suspension_stats", kSuspensionStats,
+                             kSuspensionStatCount, gSuspensionEdits.data());
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Handling")) {
+            DrawTunableTable("handling_stats", kHandlingStats,
+                             kHandlingStatCount, gHandlingEdits.data());
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Engine")) {
+            DrawTunableTable("engine_stats", kEngineStats,
+                             kEngineStatCount, gEngineEdits.data());
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Transmission")) {
+            DrawTunableTable("transmission_stats", kTransmissionStats,
+                             kTransmissionStatCount, gTransmissionEdits.data());
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Turbo")) {
+            DrawTunableTable("turbo_stats", kTurboStats,
+                             kTurboStatCount, gTurboEdits.data());
+            ImGui::EndTabItem();
+        }
+        ImGui::EndTabBar();
+    }
+}
+
+void DrawExternalTable(const char *tableId,
+                       const ExternalStat *stats, size_t count,
+                       StatEdit *edits) {
+    if (ImGui::BeginTable(tableId, 4,
                           ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV |
                           ImGuiTableFlags_SizingStretchProp)) {
-        ImGui::TableSetupColumn("Stat", ImGuiTableColumnFlags_WidthFixed, 180.0f);
+        ImGui::TableSetupColumn("Control",
+            ImGuiTableColumnFlags_WidthFixed, 200.0f);
         ImGui::TableSetupColumn("Value");
         ImGui::TableSetupColumn("Delta");
-        ImGui::TableSetupColumn("Actions", ImGuiTableColumnFlags_WidthFixed,
-                                150.0f);
+        ImGui::TableSetupColumn("Actions",
+            ImGuiTableColumnFlags_WidthFixed, 150.0f);
         ImGui::TableHeadersRow();
-
-        for (size_t index = 0; index < kStatCount; ++index) {
-            StatEdit &edit = gPlayerEdits[index];
+        for (size_t index = 0; index < count; ++index) {
+            const ExternalStat &stat = stats[index];
+            StatEdit &edit = edits[index];
+            ImGui::PushID(static_cast<int>(index));
             ImGui::TableNextRow();
             ImGui::TableSetColumnIndex(0);
-            ImGui::TextUnformatted(kStats[index].label);
+            ImGui::TextUnformatted(stat.label);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("%s", stat.description);
             ImGui::TableSetColumnIndex(1);
             ImGui::BeginDisabled(!edit.available);
-            ImGui::PushItemWidth(-1.0f);
-            char valueId[32];
-            std::snprintf(valueId, sizeof(valueId), "##value%zu", index);
-            ImGui::InputFloat(valueId, &edit.value, 0.0f, 0.0f, "%.4f");
-            ImGui::TableSetColumnIndex(2);
-            char deltaId[32];
-            std::snprintf(deltaId, sizeof(deltaId), "##delta%zu", index);
-            ImGui::InputFloat(deltaId, &edit.delta, 0.0f, 0.0f, "%.4f");
-            ImGui::PopItemWidth();
-            ImGui::TableSetColumnIndex(3);
-            char setId[40];
-            std::snprintf(setId, sizeof(setId), "Set##set%zu", index);
-            if (ImGui::Button(setId))
-                ApplyPlayerStat(index, false);
-            ImGui::SameLine();
-            char addId[40];
-            std::snprintf(addId, sizeof(addId), "Add##add%zu", index);
-            if (ImGui::Button(addId))
-                ApplyPlayerStat(index, true);
+            if (stat.isBoolean) {
+                bool enabled = edit.value >= 0.5f;
+                if (ImGui::Checkbox("##enabled", &enabled)) {
+                    edit.value = enabled ? 1.0f : 0.0f;
+                    ApplyExternalStat(stat, edit, false);
+                }
+                ImGui::TableSetColumnIndex(2);
+                ImGui::TextDisabled("boolean");
+                ImGui::TableSetColumnIndex(3);
+                ImGui::TextDisabled("applies immediately");
+            } else {
+                ImGui::PushItemWidth(-1.0f);
+                ImGui::InputFloat("##value", &edit.value, 0.0f, 0.0f, "%.4f");
+                ImGui::TableSetColumnIndex(2);
+                ImGui::InputFloat("##delta", &edit.delta, 0.0f, 0.0f, "%.4f");
+                ImGui::PopItemWidth();
+                ImGui::TableSetColumnIndex(3);
+                if (ImGui::Button("Set"))
+                    ApplyExternalStat(stat, edit, false);
+                ImGui::SameLine();
+                if (ImGui::Button("Add"))
+                    ApplyExternalStat(stat, edit, true);
+            }
             ImGui::EndDisabled();
+            ImGui::PopID();
         }
         ImGui::EndTable();
     }
-    ImGui::TextWrapped(
-        "Acceleration scales the entire nine-point torque curve. Grip shifts "
-        "both axles of static and dynamic grip by the same amount.");
 }
 
 void DrawPoliceTab() {
-    ImGui::TextUnformatted("Police collections");
+    ImGui::TextUnformatted("Police and pursuit");
     ImGui::Separator();
     if (ImGui::Button("Scan police collections"))
         ScanPolice();
     ImGui::SameLine();
     ImGui::TextDisabled("%zu loaded", gCops.size());
-    ImGui::InputFloat("Mass delta", &gCopMassDelta, 0.0f, 0.0f, "%.3f");
+    ImGui::SameLine();
+    if (ImGui::Button("Reload values"))
+        RefreshExternalEdits(kPoliceStats, kPoliceStatCount,
+                             gPoliceEdits.data(), false);
+
+    if (gCops.empty())
+        ImGui::TextDisabled("Scan police collections to enable cop-specific values.");
+    DrawExternalTable("police_stats", kPoliceStats,
+                      kPoliceStatCount, gPoliceEdits.data());
+    ImGui::TextWrapped(
+        "Bulk police writes update every readable/writable matching attribute. "
+        "Shared collection pointers are deduplicated and prevalidated.");
+
+    ImGui::InputFloat("Legacy mass delta", &gCopMassDelta,
+                      0.0f, 0.0f, "%.3f");
     ImGui::SameLine();
     if (ImGui::Button("Apply mass delta"))
         ApplyPoliceDelta(false, gCopMassDelta);
-    ImGui::InputFloat("Health delta", &gCopHealthDelta, 0.0f, 0.0f, "%.3f");
+    ImGui::InputFloat("Legacy health delta", &gCopHealthDelta,
+                      0.0f, 0.0f, "%.3f");
     ImGui::SameLine();
     if (ImGui::Button("Apply health delta"))
         ApplyPoliceDelta(true, gCopHealthDelta);
@@ -725,17 +1849,17 @@ void DrawPoliceTab() {
         "when the relevant vehicle is spawned again.");
 }
 
-void DrawWorldTab() {
-    ImGui::TextUnformatted("AI and traffic");
+void DrawAiRacersTab() {
+    ImGui::TextUnformatted("AI racers");
     ImGui::Separator();
-    if (ImGui::Button("Read current globals"))
-        ReadWorldSettings();
-    ImGui::Checkbox("Disable newly spawned police", &gDisableCops);
-    ImGui::Checkbox("Disable newly spawned traffic", &gDisableTraffic);
-    ImGui::SliderFloat("SkipFE traffic density",
-                       &gTrafficDensity, 0.0f, 2.0f, "%.2f");
-    if (ImGui::Button("Apply world settings"))
-        ApplyWorldSettings();
+    if (!gAiRacerEdits[0].hasOriginal)
+        RefreshExternalEdits(kAiRacerStats, kAiRacerStatCount,
+                             gAiRacerEdits.data(), true);
+    if (ImGui::Button("Reload AI values"))
+        RefreshExternalEdits(kAiRacerStats, kAiRacerStatCount,
+                             gAiRacerEdits.data(), false);
+    DrawExternalTable("ai_racer_stats", kAiRacerStats,
+                      kAiRacerStatCount, gAiRacerEdits.data());
 
     ImGui::Spacing();
     ImGui::TextUnformatted("Player AI ownership");
@@ -750,12 +1874,34 @@ void DrawWorldTab() {
         "active player AI controller rather than editing a vehicle collection.");
 }
 
+void DrawTrafficTab() {
+    ImGui::TextUnformatted("Traffic");
+    ImGui::Separator();
+    if (!gTrafficEdits[0].hasOriginal)
+        RefreshExternalEdits(kTrafficStats, kTrafficStatCount,
+                             gTrafficEdits.data(), true);
+    if (ImGui::Button("Reload traffic values")) {
+        RefreshExternalEdits(kTrafficStats, kTrafficStatCount,
+                             gTrafficEdits.data(), false);
+        ReadWorldSettings();
+    }
+    DrawExternalTable("traffic_stats", kTrafficStats,
+                      kTrafficStatCount, gTrafficEdits.data());
+    ImGui::TextWrapped(
+        "Traffic density and disable controls target both the SkipFE global "
+        "and available traffic-pattern attributes. Street/highway speed "
+        "attributes are applied to every matching loaded collection.");
+}
+
 void DrawAboutTab() {
-    ImGui::TextUnformatted("NFSMW Stat Console 2.0");
+    ImGui::TextUnformatted("NFSMW Stat Console 2.1");
     ImGui::Separator();
     ImGui::BulletText("F11: show or hide this overlay");
     ImGui::BulletText("Mouse, typing, and keyboard navigation are active while open");
     ImGui::BulletText("Changes target the retail NFSMW attribute vault");
+    ImGui::BulletText("Player: Overview, Chassis, Suspension, Handling, Engine, Transmission, Turbo");
+    ImGui::BulletText("Police, AI Racers, and Traffic reference tuning pages");
+    ImGui::BulletText("Reset restores player values captured during the current Scan");
     ImGui::BulletText("ImGui 1.91.6, MIT licensed and vendored in extern/imgui");
     ImGui::Spacing();
     ImGui::TextWrapped(
@@ -770,7 +1916,7 @@ void DrawOverlay() {
         ImVec2(viewport->WorkPos.x + 24.0f,
                viewport->WorkPos.y + 28.0f),
         ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSize(ImVec2(720.0f, 610.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(820.0f, 660.0f), ImGuiCond_FirstUseEver);
 
     if (ImGui::Begin("NFSMW Stat Console##main", &gVisible,
                      ImGuiWindowFlags_NoCollapse)) {
@@ -788,8 +1934,12 @@ void DrawOverlay() {
                 DrawPoliceTab();
                 ImGui::EndTabItem();
             }
-            if (ImGui::BeginTabItem("AI & Traffic")) {
-                DrawWorldTab();
+            if (ImGui::BeginTabItem("AI Racers")) {
+                DrawAiRacersTab();
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("Traffic")) {
+                DrawTrafficTab();
                 ImGui::EndTabItem();
             }
             if (ImGui::BeginTabItem("About")) {

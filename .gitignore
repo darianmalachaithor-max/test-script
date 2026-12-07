@@ -12,6 +12,7 @@ build/
 CMakeCache.txt
 CMakeFiles/
 cmake_install.cmake
+out/
 
 # Editor / OS
 .vscode/
@@ -22,5 +23,17 @@ build/
 bin/
 .vs/
 *.user
+*.suo
+*.VC.db
+*.opendb
+*.idb
+*.pdb
+*.ilk
+*.exp
+*.tlog
+CMakeSettings.json
 Debug/
 Release/
+obj/
+x64/
+x86/
