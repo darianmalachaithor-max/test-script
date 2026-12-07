@@ -615,19 +615,25 @@ float gTrafficDensity = 1.0f;
 bool gDisableTraffic = false;
 bool gDisableCops = false;
 
-bool gVisible = false;
-bool gF11Down = false;
+volatile LONG gVisible = 0;
+volatile LONG gF11Down = 0;
 bool gImGuiInitialized = false;
 bool gWindowHooked = false;
 volatile LONG gShuttingDown = 0;
 HWND gWindow = nullptr;
 WNDPROC gOriginalWndProc = nullptr;
+HHOOK gKeyboardHook = nullptr;
+HHOOK gKeyboardMessageHook = nullptr;
+DWORD gKeyboardThread = 0;
 IDirect3DDevice9 *gDevice = nullptr;
 IDirect3DDevice9 *gInitFailedDevice = nullptr;
 bool gInitFailureLogged = false;
 bool gRenderCallbackLogged = false;
 bool gDuplicateCallbackLogged = false;
 bool gDuplicateInitLogged = false;
+bool gLoadingIndicatorLogged = false;
+bool gFirstOverlayFrameLogged = false;
+volatile LONG gRenderFrameCount = 0;
 volatile LONG gFrameActive = 0;
 
 std::string RuntimeLogPath() {
@@ -1519,8 +1525,83 @@ bool IsMouseOrKeyboardMessage(UINT message) {
            message == WM_CHAR || message == WM_IME_CHAR;
 }
 
+void ToggleOverlay(const char *source) {
+    LONG previous = gVisible;
+    for (;;) {
+        const LONG next = previous ? 0 : 1;
+        const LONG observed =
+            InterlockedCompareExchange(&gVisible, next, previous);
+        if (observed == previous) {
+            char message[160] = {};
+            std::snprintf(message, sizeof(message),
+                          "%s: F11 overlay %s",
+                          source, next ? "visible" : "hidden");
+            RuntimeLog(message);
+            if (next)
+                SetStatus("Overlay open. Press F11 again to return to the game.");
+            return;
+        }
+        previous = observed;
+    }
+}
+
+void HandleF11State(bool down, bool repeat, const char *source) {
+    if (!down) {
+        InterlockedExchange(&gF11Down, 0);
+        return;
+    }
+    if (repeat)
+        return;
+    if (InterlockedCompareExchange(&gF11Down, 1, 0) == 0)
+        ToggleOverlay(source);
+}
+
+LRESULT CALLBACK OverlayKeyboardHook(int code, WPARAM wParam, LPARAM lParam) {
+    if (code == HC_ACTION && wParam == VK_F11) {
+        const ULONG_PTR bits = static_cast<ULONG_PTR>(lParam);
+        const bool down = (bits & (1u << 31)) == 0;
+        const bool repeat = down && ((bits & (1u << 30)) != 0);
+        HandleF11State(down, repeat, "WH_KEYBOARD");
+        return 1;
+    }
+    return CallNextHookEx(gKeyboardHook, code, wParam, lParam);
+}
+
+LRESULT CALLBACK OverlayKeyboardMessageHook(
+        int code, WPARAM wParam, LPARAM lParam) {
+    if (code == HC_ACTION && lParam) {
+        MSG *message = reinterpret_cast<MSG *>(lParam);
+        if (message && message->wParam == VK_F11) {
+            const bool down =
+                message->message == WM_KEYDOWN ||
+                message->message == WM_SYSKEYDOWN;
+            const bool up =
+                message->message == WM_KEYUP ||
+                message->message == WM_SYSKEYUP;
+            if (down || up) {
+                const bool repeat = down &&
+                    ((message->lParam & (1u << 30)) != 0);
+                HandleF11State(down, repeat, "GetMessage");
+                message->message = WM_NULL;
+            }
+        }
+    }
+    return CallNextHookEx(gKeyboardMessageHook, code, wParam, lParam);
+}
+
 LRESULT CALLBACK OverlayWndProc(HWND window, UINT message,
                                 WPARAM wParam, LPARAM lParam) {
+    if (!gShuttingDown &&
+        (message == WM_KEYDOWN || message == WM_SYSKEYDOWN ||
+         message == WM_KEYUP || message == WM_SYSKEYUP) &&
+        wParam == VK_F11) {
+        const bool down =
+            message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+        HandleF11State(
+            down, down && ((static_cast<ULONG_PTR>(lParam) & (1u << 30)) != 0),
+            "WndProc");
+        return 1;
+    }
     if (!gShuttingDown &&
         ImGui_ImplWin32_WndProcHandler(window, message, wParam, lParam))
         return 1;
@@ -1554,6 +1635,168 @@ void ConfigureStyle() {
     colors[ImGuiCol_FrameBg] = ImVec4(0.10f, 0.11f, 0.13f, 1.0f);
 }
 
+bool IsCurrentProcessWindow(HWND window) {
+    if (!window || !IsWindow(window))
+        return false;
+    DWORD processId = 0;
+    GetWindowThreadProcessId(window, &processId);
+    return processId == GetCurrentProcessId();
+}
+
+HWND ResolveRenderWindow(IDirect3DDevice9 *device) {
+    D3DDEVICE_CREATION_PARAMETERS creation{};
+    if (SUCCEEDED(device->GetCreationParameters(&creation)) &&
+        IsCurrentProcessWindow(creation.hFocusWindow))
+        return creation.hFocusWindow;
+
+    IDirect3DSwapChain9 *swapChain = nullptr;
+    if (SUCCEEDED(device->GetSwapChain(0, &swapChain)) && swapChain) {
+        D3DPRESENT_PARAMETERS parameters{};
+        const HRESULT result = swapChain->GetPresentParameters(&parameters);
+        swapChain->Release();
+        if (SUCCEEDED(result) &&
+            IsCurrentProcessWindow(parameters.hDeviceWindow))
+            return parameters.hDeviceWindow;
+    }
+
+    HWND foreground = GetForegroundWindow();
+    return IsCurrentProcessWindow(foreground) ? foreground : nullptr;
+}
+
+void RemoveInputHooks() {
+    if (gKeyboardHook) {
+        UnhookWindowsHookEx(gKeyboardHook);
+        gKeyboardHook = nullptr;
+    }
+    if (gKeyboardMessageHook) {
+        UnhookWindowsHookEx(gKeyboardMessageHook);
+        gKeyboardMessageHook = nullptr;
+    }
+    gKeyboardThread = 0;
+    if (gWindowHooked && gWindow && gOriginalWndProc) {
+        const WNDPROC current = reinterpret_cast<WNDPROC>(
+            GetWindowLongPtrA(gWindow, GWLP_WNDPROC));
+        if (current == &OverlayWndProc)
+            SetWindowLongPtrA(gWindow, GWLP_WNDPROC,
+                              reinterpret_cast<LONG_PTR>(gOriginalWndProc));
+        else
+            RuntimeLog("Win32 subclass changed by another owner; not restoring");
+    }
+    gWindowHooked = false;
+    gOriginalWndProc = nullptr;
+}
+
+void InstallInputHooks(HWND window) {
+    gWindow = window;
+    SetLastError(ERROR_SUCCESS);
+    gOriginalWndProc = reinterpret_cast<WNDPROC>(
+        SetWindowLongPtrA(window, GWLP_WNDPROC,
+                          reinterpret_cast<LONG_PTR>(&OverlayWndProc)));
+    if (gOriginalWndProc) {
+        gWindowHooked = true;
+        RuntimeLog("Win32 window subclass installed");
+    } else {
+        char message[128] = {};
+        std::snprintf(message, sizeof(message),
+                      "Win32 window subclass failed (error %lu)",
+                      GetLastError());
+        RuntimeLog(message);
+    }
+
+    gKeyboardThread = GetWindowThreadProcessId(window, nullptr);
+    HMODULE module = nullptr;
+    GetModuleHandleExA(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCSTR>(&OverlayKeyboardHook),
+        &module);
+    if (module && gKeyboardThread) {
+        gKeyboardHook = SetWindowsHookExA(
+            WH_KEYBOARD, &OverlayKeyboardHook, module, gKeyboardThread);
+        gKeyboardMessageHook = SetWindowsHookExA(
+            WH_GETMESSAGE, &OverlayKeyboardMessageHook,
+            module, gKeyboardThread);
+    }
+
+    char message[192] = {};
+    if (gKeyboardHook) {
+        std::snprintf(message, sizeof(message),
+                      "WH_KEYBOARD F11 hook installed hwnd=0x%p thread=%lu",
+                      window, gKeyboardThread);
+    } else {
+        std::snprintf(message, sizeof(message),
+                      "WH_KEYBOARD F11 hook unavailable hwnd=0x%p thread=%lu "
+                      "(GetAsyncKeyState fallback remains active)",
+                      window, gKeyboardThread);
+    }
+    RuntimeLog(message);
+    RuntimeLog(gKeyboardMessageHook
+                   ? "WH_GETMESSAGE F11 hook installed as secondary path"
+                   : "WH_GETMESSAGE F11 hook unavailable");
+}
+
+struct LoadingIndicatorVertex {
+    float x;
+    float y;
+    float z;
+    float rhw;
+    D3DCOLOR color;
+};
+
+void DrawLoadingIndicator(IDirect3DDevice9 *device) {
+    IDirect3DStateBlock9 *state = nullptr;
+    if (FAILED(device->CreateStateBlock(D3DSBT_ALL, &state)) || !state)
+        return;
+    state->Capture();
+
+    D3DVIEWPORT9 viewport{};
+    if (FAILED(device->GetViewport(&viewport))) {
+        state->Apply();
+        state->Release();
+        return;
+    }
+
+    const float center = static_cast<float>(viewport.X + viewport.Width / 2);
+    const float top = static_cast<float>(viewport.Y + 12);
+    const D3DCOLOR colors[] = {
+        D3DCOLOR_ARGB(240, 0, 210, 255),
+        D3DCOLOR_ARGB(240, 255, 145, 0),
+        D3DCOLOR_ARGB(240, 0, 210, 255)
+    };
+
+    device->SetPixelShader(nullptr);
+    device->SetVertexShader(nullptr);
+    device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+    device->SetRenderState(D3DRS_ZENABLE, FALSE);
+    device->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+    device->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+    device->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+    device->SetTexture(0, nullptr);
+
+    for (int index = 0; index < 3; ++index) {
+        const float left = center - 39.0f + index * 28.0f;
+        const float bottom = top + 9.0f;
+        const LoadingIndicatorVertex vertices[] = {
+            {left, top, 0.0f, 1.0f, colors[index]},
+            {left + 22.0f, top, 0.0f, 1.0f, colors[index]},
+            {left + 22.0f, bottom, 0.0f, 1.0f, colors[index]},
+            {left, top, 0.0f, 1.0f, colors[index]},
+            {left + 22.0f, bottom, 0.0f, 1.0f, colors[index]},
+            {left, bottom, 0.0f, 1.0f, colors[index]},
+        };
+        device->DrawPrimitiveUP(
+            D3DPT_TRIANGLELIST, 2, vertices,
+            sizeof(LoadingIndicatorVertex));
+    }
+
+    state->Apply();
+    state->Release();
+    if (!gLoadingIndicatorLogged) {
+        RuntimeLog("D3D loading indicator drawn before ImGui backend ready");
+        gLoadingIndicatorLogged = true;
+    }
+}
+
 bool InitializeOverlay(IDirect3DDevice9 *device) {
     if (gImGuiInitialized)
         return device == gDevice;
@@ -1566,11 +1809,10 @@ bool InitializeOverlay(IDirect3DDevice9 *device) {
     }
     gInitFailedDevice = device;
 
-    D3DDEVICE_CREATION_PARAMETERS creation{};
-    if (FAILED(device->GetCreationParameters(&creation)) ||
-        !creation.hFocusWindow) {
+    HWND window = ResolveRenderWindow(device);
+    if (!window) {
         if (!gInitFailureLogged) {
-            RuntimeLog("ImGui init failed: no focus window from D3D9 device");
+            RuntimeLog("ImGui init failed: no in-process D3D9 window");
             gInitFailureLogged = true;
         }
         return false;
@@ -1584,7 +1826,7 @@ bool InitializeOverlay(IDirect3DDevice9 *device) {
     io.LogFilename = nullptr;
     ConfigureStyle();
 
-    if (!ImGui_ImplWin32_Init(creation.hFocusWindow) ||
+    if (!ImGui_ImplWin32_Init(window) ||
         !ImGui_ImplDX9_Init(device)) {
         if (!gInitFailureLogged) {
             RuntimeLog("ImGui backend initialization failed");
@@ -1596,36 +1838,22 @@ bool InitializeOverlay(IDirect3DDevice9 *device) {
     }
 
     gDevice = device;
-    gWindow = creation.hFocusWindow;
-    gOriginalWndProc = reinterpret_cast<WNDPROC>(
-        SetWindowLongPtrA(gWindow, GWLP_WNDPROC,
-                          reinterpret_cast<LONG_PTR>(&OverlayWndProc)));
-    if (!gOriginalWndProc) {
-        RuntimeLog("ImGui input hook failed: SetWindowLongPtr returned null");
-        ImGui_ImplDX9_Shutdown();
-        ImGui_ImplWin32_Shutdown();
-        ImGui::DestroyContext();
-        return false;
-    }
-    gWindowHooked = true;
+    InstallInputHooks(window);
     gImGuiInitialized = true;
     gInitFailedDevice = nullptr;
     gInitFailureLogged = false;
     gDuplicateInitLogged = false;
-    RuntimeLog("ImGui Win32/DX9 initialized");
+    char message[160] = {};
+    std::snprintf(message, sizeof(message),
+                  "ImGui Win32/DX9 initialized hwnd=0x%p device=0x%p",
+                  window, device);
+    RuntimeLog(message);
     return true;
 }
 
 void PollHotkey() {
     const bool down = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
-    if (down && !gF11Down) {
-        gVisible = !gVisible;
-        RuntimeLog(gVisible ? "F11: overlay visible"
-                            : "F11: overlay hidden");
-        if (gVisible)
-            SetStatus("Overlay open. Press F11 again to return to the game.");
-    }
-    gF11Down = down;
+    HandleF11State(down, false, "GetAsyncKeyState");
 }
 
 void DrawTunableTable(const char *tableId,
@@ -2055,18 +2283,26 @@ void OnEndScene(void *rawDevice) {
     IDirect3DDevice9 *device = static_cast<IDirect3DDevice9 *>(rawDevice);
     if (!device)
         return;
+    const LONG renderCount =
+        InterlockedIncrement(&gRenderFrameCount);
     if (!gRenderCallbackLogged) {
-        RuntimeLog("D3D9 render callback received");
+        char message[160] = {};
+        std::snprintf(message, sizeof(message),
+                      "D3D9 first render callback received device=0x%p",
+                      device);
+        RuntimeLog(message);
         gRenderCallbackLogged = true;
+    } else if ((renderCount % 600) == 0) {
+        char message[128] = {};
+        std::snprintf(message, sizeof(message),
+                      "D3D9 render heartbeat frame=%ld", renderCount);
+        RuntimeLog(message);
     }
     if (gImGuiInitialized && device != gDevice) {
         RuntimeLog(gVisible
                        ? "D3D9 device changed; preserving visible state"
                        : "D3D9 device changed; preserving hidden state");
-        if (gWindowHooked && gWindow && gOriginalWndProc)
-            SetWindowLongPtrA(
-                gWindow, GWLP_WNDPROC,
-                reinterpret_cast<LONG_PTR>(gOriginalWndProc));
+        RemoveInputHooks();
         ImGui_ImplDX9_Shutdown();
         ImGui_ImplWin32_Shutdown();
         ImGui::DestroyContext();
@@ -2078,8 +2314,11 @@ void OnEndScene(void *rawDevice) {
         gInitFailedDevice = nullptr;
         gDuplicateInitLogged = false;
     }
-    if (!gImGuiInitialized && !InitializeOverlay(device))
-        return;
+    if (!gImGuiInitialized) {
+        DrawLoadingIndicator(device);
+        if (!InitializeOverlay(device))
+            return;
+    }
     if (device != gDevice)
         return;
 
@@ -2094,6 +2333,18 @@ void OnEndScene(void *rawDevice) {
     ImGui::EndFrame();
     ImGui::Render();
     ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
+    if (!gFirstOverlayFrameLogged) {
+        ImDrawData *drawData = ImGui::GetDrawData();
+        char message[160] = {};
+        std::snprintf(message, sizeof(message),
+                      "ImGui first overlay frame rendered valid=%d "
+                      "draw_lists=%d vertices=%d",
+                      drawData ? drawData->Valid : 0,
+                      drawData ? drawData->CmdListsCount : 0,
+                      drawData ? drawData->TotalVtxCount : 0);
+        RuntimeLog(message);
+        gFirstOverlayFrameLogged = true;
+    }
 }
 
 void OnReset(void *, int post) {
@@ -2121,9 +2372,7 @@ void ShutdownOverlay() {
         return;
 
     nfsmw_d3d9_uninstall();
-    if (gWindowHooked && gWindow && gOriginalWndProc)
-        SetWindowLongPtrA(gWindow, GWLP_WNDPROC,
-                          reinterpret_cast<LONG_PTR>(gOriginalWndProc));
+    RemoveInputHooks();
     if (gImGuiInitialized) {
         ImGui_ImplDX9_Shutdown();
         ImGui_ImplWin32_Shutdown();

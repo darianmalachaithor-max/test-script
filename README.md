@@ -78,19 +78,31 @@ does not log every frame. A healthy load reaches these events in order:
 ASI plugin main entered in speed.exe
 D3D9 hook worker waiting for a live device
 D3D9 Present hook installed
-D3D9 render callback received
-ImGui Win32/DX9 initialized
-F11: overlay visible
-F11: overlay hidden
+D3D9 first render callback received device=0x...
+D3D loading indicator drawn before ImGui backend ready
+Win32 window subclass installed
+WH_KEYBOARD F11 hook installed hwnd=0x... thread=...
+WH_GETMESSAGE F11 hook installed as secondary path
+ImGui Win32/DX9 initialized hwnd=0x... device=0x...
+GetMessage: F11 overlay visible
+GetMessage: F11 overlay hidden
 ```
 
 `EndScene hook installed` is a valid fallback for a title/device path where the
-Present slot cannot be patched. If the file is absent, the ASI loader did not
-load the module or the game executable did not pass the `speed.exe` target
-check. If it stops at `waiting for a live device`, verify the installed game is
-the expected 32-bit retail NFSMW executable and ASI loader. If it reaches the
-render callback but reports an ImGui initialization failure, keep the log with
-the ASI when reporting the issue.
+Present slot cannot be patched. While the D3D callback exists but ImGui is not
+ready, three cyan/orange bars appear at the top center of the game window.
+`WH_KEYBOARD`, `WndProc`, and `GetMessage` are alternative delivery paths for
+F11; the log records which one toggled. `GetAsyncKeyState` remains a fallback
+for games that bypass ordinary window messages.
+
+If the file is absent, the ASI loader did not load the module or the game
+executable did not pass the `speed.exe` target check. If it stops at `waiting
+for a live device`, verify the expected 32-bit retail executable and ASI
+loader. No render callback means the chosen Present/EndScene vtable is not being
+called. A callback but no `ImGui ... initialized` line means window/backend
+initialization failed; the three-bar indicator should remain visible. If
+`ImGui first overlay frame rendered` is absent after pressing F11, check the
+F11 source log and DrawData counts. Keep the log with the ASI when reporting.
 
 ## Build
 
