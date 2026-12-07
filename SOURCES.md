@@ -62,6 +62,19 @@ extern/imgui/backends/imgui_impl_win32.h
 `imgui_demo.cpp` and optional FreeType/renderer backends are intentionally not
 vendored because the Stat Console target does not compile or reference them.
 
+### Droid Sans (Apache-2.0)
+
+The ImGui 1.91.6 `misc/fonts/DroidSans.ttf` is embedded as generated C source
+in `extern/fonts/droid_sans_ttf.h`. It is passed to
+`AddFontFromMemoryTTF()` with atlas ownership disabled, so the runtime does not
+read a font path.
+
+```text
+extern/fonts/droid_sans_ttf.h
+extern/fonts/DroidSans-NOTICE.txt
+extern/fonts/Apache-2.0.txt
+```
+
 ### MinHook 1.3.3 (BSD-2-Clause)
 
 License: `extern/minhook/LICENSE.txt`

@@ -1,0 +1,10 @@
+Droid Sans
+
+Digitized data copyright (c) 2007 Google Corporation.
+Designed by Steve Matteson of Ascender Corporation.
+
+The Droid Sans font embedded in droid_sans_ttf.h was copied from the ImGui
+v1.91.6 distribution at misc/fonts/DroidSans.ttf. The font is licensed under
+the Apache License, Version 2.0. The complete license is in Apache-2.0.txt.
+
+http://www.apache.org/licenses/LICENSE-2.0

@@ -29,11 +29,13 @@ The overlay is rendered through the game's Direct3D 9 EndScene hook and contains
   shortcut chance, plus the existing force/release AI-control actions.
 - **Traffic** — density, SkipFE traffic toggle, street speed, and highway
   speed.
+- **Appearance** — embedded Droid Sans font scale, key text/background/accent/
+  border colors, apply/reset controls, and explicit geometry saving.
 - **About** — hotkey, category, reset, and shared-vault behavior notes.
 
 The menu captures mouse and keyboard window messages while visible so text
 entry and controls are usable without interacting with the game's menus.
-Press **F11** again or close the window to return control to the game.
+Press **F11** again to return control to the game.
 
 Stat values live in the engine's attribute database:
 
@@ -62,7 +64,13 @@ Install **only `NFSMWStatConsole.asi`** for an ASI-loader setup. Do not also cop
 `NFSMWStatConsole.dll`; the `.asi` is the complete Win32 module with the static
 MSVC runtime and all ImGui code linked in. The DLL output is retained only for
 BepInEx/native-loader workflows. Dear ImGui and its Win32/DirectX 9 backends
-are vendored under `extern/imgui/`.
+are vendored under `extern/imgui/`. Droid Sans 18 px is embedded from
+`extern/fonts/`; no machine-absolute or external runtime font path is used.
+
+The main window is moved and resized only by the user. Geometry is persisted
+in `NFSMWStatConsole.imgui.ini` beside the ASI. Font scale and colors are saved
+in `NFSMWStatConsole.appearance.ini` only when Apply or Reset is used. Applying
+appearance settings does not rebuild the font atlas or move/resize the panel.
 
 The menu starts hidden. **F11** shows it and then edge-toggles it on/off.
 Holding F11 does not repeatedly toggle the overlay. Mouse and keyboard input

@@ -6,6 +6,9 @@
  */
 
 #define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <d3d9.h>
 
@@ -15,6 +18,7 @@
 #include <imgui.h>
 #include <backends/imgui_impl_dx9.h>
 #include <backends/imgui_impl_win32.h>
+#include "../extern/fonts/droid_sans_ttf.h"
 
 #include <algorithm>
 #include <array>
@@ -603,6 +607,32 @@ struct StatusMessage {
     bool error = false;
 };
 
+enum AppearanceColor {
+    kAppearanceText = 0,
+    kAppearanceWindowBg,
+    kAppearanceChildBg,
+    kAppearanceFrameBg,
+    kAppearanceBorder,
+    kAppearanceAccent,
+    kAppearanceButton,
+    kAppearanceCheck,
+    kAppearanceColorCount,
+};
+
+struct AppearanceSettings {
+    float fontScale = 1.0f;
+    std::array<ImVec4, kAppearanceColorCount> colors = {{
+        ImVec4(0.92f, 0.94f, 0.96f, 1.0f),
+        ImVec4(0.055f, 0.060f, 0.070f, 0.98f),
+        ImVec4(0.08f, 0.09f, 0.10f, 0.96f),
+        ImVec4(0.10f, 0.11f, 0.13f, 1.0f),
+        ImVec4(0.30f, 0.32f, 0.35f, 0.85f),
+        ImVec4(0.72f, 0.30f, 0.07f, 1.0f),
+        ImVec4(0.18f, 0.20f, 0.23f, 1.0f),
+        ImVec4(1.0f, 0.48f, 0.16f, 1.0f),
+    }};
+};
+
 Vehicle gPlayer;
 std::vector<Vehicle> gCops;
 StatEdit gPlayerEdits[kStatCount];
@@ -627,6 +657,15 @@ volatile LONG gWndProcSawF11 = 0;
 DWORD gLastF11ToggleTick = 0;
 volatile LONG gDetailedFrameLogs = 0;
 IDirect3DDevice9 *gDevice = nullptr;
+ImVec2 gMainWindowPosition(24.0f, 28.0f);
+ImVec2 gMainWindowSize(820.0f, 660.0f);
+bool gHaveMainWindowGeometry = false;
+std::string gImGuiIniPath;
+std::string gAppearanceIniPath;
+AppearanceSettings gAppearanceDefaults;
+AppearanceSettings gAppearance;
+AppearanceSettings gPendingAppearance;
+bool gAppearanceLoaded = false;
 IDirect3DDevice9 *gInitFailedDevice = nullptr;
 bool gInitFailureLogged = false;
 bool gRenderCallbackLogged = false;
@@ -638,24 +677,44 @@ volatile LONG gRenderFromPresent = 0;
 volatile LONG gRenderFrameCount = 0;
 volatile LONG gFrameActive = 0;
 
-std::string RuntimeLogPath() {
+std::string PluginDirectoryPath() {
     char modulePath[MAX_PATH] = {};
     HMODULE module = nullptr;
     if (!GetModuleHandleExA(
             GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
             GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            reinterpret_cast<LPCSTR>(&RuntimeLogPath), &module) ||
+            reinterpret_cast<LPCSTR>(&PluginDirectoryPath), &module) ||
         !module)
-        return "NFSMWStatConsole.log";
+        return {};
     const DWORD length =
         GetModuleFileNameA(module, modulePath, sizeof(modulePath));
     if (!length || length >= sizeof(modulePath))
-        return "NFSMWStatConsole.log";
+        return {};
     std::string path(modulePath, length);
     const size_t slash = path.find_last_of("\\/");
     if (slash == std::string::npos)
-        return "NFSMWStatConsole.log";
-    return path.substr(0, slash + 1) + "NFSMWStatConsole.log";
+        return {};
+    return path.substr(0, slash + 1);
+}
+
+void EnsureConfigPaths() {
+    if (!gImGuiIniPath.empty())
+        return;
+    const std::string directory = PluginDirectoryPath();
+    gImGuiIniPath =
+        directory.empty() ? "NFSMWStatConsole.imgui.ini"
+                          : directory + "NFSMWStatConsole.imgui.ini";
+    gAppearanceIniPath =
+        directory.empty() ? "NFSMWStatConsole.appearance.ini"
+                          : directory + "NFSMWStatConsole.appearance.ini";
+}
+
+std::string RuntimeLogPath() {
+    EnsureConfigPaths();
+    const std::string directory = PluginDirectoryPath();
+    return directory.empty()
+        ? "NFSMWStatConsole.log"
+        : directory + "NFSMWStatConsole.log";
 }
 
 void RuntimeLog(const char *message) {
@@ -1539,6 +1598,153 @@ bool IsMouseOrKeyboardMessage(UINT message) {
            message == WM_CHAR || message == WM_IME_CHAR;
 }
 
+const char *const kAppearanceKeys[kAppearanceColorCount] = {
+    "Text", "WindowBackground", "ChildBackground", "FrameBackground",
+    "Border", "Accent", "Button", "CheckMark"
+};
+
+ImVec4 Tinted(const ImVec4 &color, float factor) {
+    return ImVec4(
+        std::min(1.0f, color.x * factor),
+        std::min(1.0f, color.y * factor),
+        std::min(1.0f, color.z * factor),
+        color.w);
+}
+
+void ApplyAppearance(const AppearanceSettings &appearance) {
+    ImGuiStyle &style = ImGui::GetStyle();
+    ImGuiIO &io = ImGui::GetIO();
+    ImVec4 *colors = style.Colors;
+    const ImVec4 &accent = appearance.colors[kAppearanceAccent];
+    const ImVec4 &button = appearance.colors[kAppearanceButton];
+
+    io.FontGlobalScale =
+        std::clamp(appearance.fontScale, 0.75f, 1.5f);
+    colors[ImGuiCol_Text] =
+        appearance.colors[kAppearanceText];
+    colors[ImGuiCol_TextDisabled] =
+        Tinted(appearance.colors[kAppearanceText], 0.65f);
+    colors[ImGuiCol_WindowBg] =
+        appearance.colors[kAppearanceWindowBg];
+    colors[ImGuiCol_ChildBg] =
+        appearance.colors[kAppearanceChildBg];
+    colors[ImGuiCol_PopupBg] =
+        appearance.colors[kAppearanceChildBg];
+    colors[ImGuiCol_FrameBg] =
+        appearance.colors[kAppearanceFrameBg];
+    colors[ImGuiCol_FrameBgHovered] =
+        Tinted(appearance.colors[kAppearanceFrameBg], 1.3f);
+    colors[ImGuiCol_FrameBgActive] =
+        Tinted(appearance.colors[kAppearanceFrameBg], 1.5f);
+    colors[ImGuiCol_Border] =
+        appearance.colors[kAppearanceBorder];
+    colors[ImGuiCol_BorderShadow] =
+        ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
+    colors[ImGuiCol_Header] = ImVec4(
+        accent.x, accent.y, accent.z, 0.70f);
+    colors[ImGuiCol_HeaderHovered] = ImVec4(
+        accent.x, accent.y, accent.z, 0.84f);
+    colors[ImGuiCol_HeaderActive] = ImVec4(
+        accent.x, accent.y, accent.z, 0.94f);
+    colors[ImGuiCol_Tab] = Tinted(button, 0.9f);
+    colors[ImGuiCol_TabHovered] = Tinted(accent, 0.90f);
+    colors[ImGuiCol_TabSelected] = Tinted(button, 1.35f);
+    colors[ImGuiCol_Button] = button;
+    colors[ImGuiCol_ButtonHovered] = accent;
+    colors[ImGuiCol_ButtonActive] = Tinted(accent, 1.15f);
+    colors[ImGuiCol_CheckMark] =
+        appearance.colors[kAppearanceCheck];
+    colors[ImGuiCol_SliderGrab] = accent;
+    colors[ImGuiCol_SliderGrabActive] = Tinted(accent, 1.15f);
+    colors[ImGuiCol_SeparatorHovered] = accent;
+    colors[ImGuiCol_ResizeGrip] =
+        ImVec4(accent.x, accent.y, accent.z, 0.30f);
+    colors[ImGuiCol_ResizeGripHovered] = accent;
+    colors[ImGuiCol_ResizeGripActive] = Tinted(accent, 1.1f);
+}
+
+float ReadAppearanceFloat(const char *key, float fallback) {
+    char text[64] = {};
+    if (!GetPrivateProfileStringA(
+            "Appearance", key, "", text, sizeof(text),
+            gAppearanceIniPath.c_str()) || !*text)
+        return fallback;
+    char *end = nullptr;
+    const float value = std::strtof(text, &end);
+    return end != text && std::isfinite(value) ? value : fallback;
+}
+
+ImVec4 ReadAppearanceColor(
+        const char *key, const ImVec4 &fallback) {
+    char text[128] = {};
+    if (!GetPrivateProfileStringA(
+            "Appearance", key, "", text, sizeof(text),
+            gAppearanceIniPath.c_str()) || !*text)
+        return fallback;
+    float red = fallback.x;
+    float green = fallback.y;
+    float blue = fallback.z;
+    float alpha = fallback.w;
+    if (std::sscanf(text, "%f,%f,%f,%f",
+                    &red, &green, &blue, &alpha) != 4)
+        return fallback;
+    if (!std::isfinite(red) || !std::isfinite(green) ||
+        !std::isfinite(blue) || !std::isfinite(alpha))
+        return fallback;
+    return ImVec4(
+        std::clamp(red, 0.0f, 1.0f),
+        std::clamp(green, 0.0f, 1.0f),
+        std::clamp(blue, 0.0f, 1.0f),
+        std::clamp(alpha, 0.0f, 1.0f));
+}
+
+void LoadAppearanceSettings() {
+    EnsureConfigPaths();
+    if (gAppearanceLoaded)
+        return;
+    gAppearance = gAppearanceDefaults;
+    gAppearance.fontScale = std::clamp(
+        ReadAppearanceFloat("FontScale", gAppearance.fontScale),
+        0.75f, 1.5f);
+    for (int index = 0; index < kAppearanceColorCount; ++index)
+        gAppearance.colors[index] = ReadAppearanceColor(
+            kAppearanceKeys[index], gAppearance.colors[index]);
+    gPendingAppearance = gAppearance;
+    gAppearanceLoaded = true;
+}
+
+bool SaveAppearanceSettings() {
+    EnsureConfigPaths();
+    char value[128] = {};
+    std::snprintf(value, sizeof(value), "%.4f", gAppearance.fontScale);
+    bool ok = WritePrivateProfileStringA(
+        "Appearance", "FontScale", value,
+        gAppearanceIniPath.c_str()) != FALSE;
+    for (int index = 0; index < kAppearanceColorCount; ++index) {
+        const ImVec4 &color = gAppearance.colors[index];
+        std::snprintf(value, sizeof(value), "%.4f,%.4f,%.4f,%.4f",
+                      color.x, color.y, color.z, color.w);
+        ok = WritePrivateProfileStringA(
+                 "Appearance", kAppearanceKeys[index], value,
+                 gAppearanceIniPath.c_str()) != FALSE && ok;
+    }
+    return ok;
+}
+
+bool ApplyPendingAppearance() {
+    gPendingAppearance.fontScale =
+        std::clamp(gPendingAppearance.fontScale, 0.75f, 1.5f);
+    gAppearance = gPendingAppearance;
+    ApplyAppearance(gAppearance);
+    return SaveAppearanceSettings();
+}
+
+void RestoreDefaultAppearance() {
+    gPendingAppearance = gAppearanceDefaults;
+    gAppearance = gAppearanceDefaults;
+    ApplyAppearance(gAppearance);
+}
+
 void ToggleOverlay(const char *source) {
     LONG previous = gVisible;
     for (;;) {
@@ -1608,20 +1814,7 @@ void ConfigureStyle() {
     style.WindowBorderSize = 1.0f;
     style.FrameBorderSize = 0.0f;
     style.ItemSpacing = ImVec2(8.0f, 6.0f);
-
-    ImVec4 *colors = style.Colors;
-    colors[ImGuiCol_WindowBg] = ImVec4(0.055f, 0.060f, 0.070f, 0.98f);
-    colors[ImGuiCol_Header] = ImVec4(0.72f, 0.30f, 0.07f, 0.70f);
-    colors[ImGuiCol_HeaderHovered] = ImVec4(0.88f, 0.38f, 0.10f, 0.80f);
-    colors[ImGuiCol_HeaderActive] = ImVec4(0.95f, 0.45f, 0.14f, 0.90f);
-    colors[ImGuiCol_Tab] = ImVec4(0.16f, 0.17f, 0.19f, 1.0f);
-    colors[ImGuiCol_TabHovered] = ImVec4(0.72f, 0.30f, 0.07f, 0.80f);
-    colors[ImGuiCol_TabSelected] = ImVec4(0.24f, 0.24f, 0.27f, 1.0f);
-    colors[ImGuiCol_Button] = ImVec4(0.18f, 0.20f, 0.23f, 1.0f);
-    colors[ImGuiCol_ButtonHovered] = ImVec4(0.78f, 0.33f, 0.08f, 1.0f);
-    colors[ImGuiCol_ButtonActive] = ImVec4(0.92f, 0.40f, 0.11f, 1.0f);
-    colors[ImGuiCol_CheckMark] = ImVec4(1.0f, 0.48f, 0.16f, 1.0f);
-    colors[ImGuiCol_FrameBg] = ImVec4(0.10f, 0.11f, 0.13f, 1.0f);
+    ApplyAppearance(gAppearance);
 }
 
 bool IsCurrentProcessWindow(HWND window) {
@@ -1812,12 +2005,27 @@ bool InitializeOverlay(IDirect3DDevice9 *device) {
         return false;
     }
 
+    EnsureConfigPaths();
+    LoadAppearanceSettings();
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO &io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-    io.IniFilename = nullptr;
+    io.IniFilename = gImGuiIniPath.c_str();
     io.LogFilename = nullptr;
+    ImFontConfig fontConfig;
+    fontConfig.FontDataOwnedByAtlas = false;
+    fontConfig.OversampleH = 2;
+    fontConfig.OversampleV = 2;
+    fontConfig.PixelSnapH = true;
+    ImFont *font = io.Fonts->AddFontFromMemoryTTF(
+        nfsmw_droid_sans_ttf,
+        static_cast<int>(nfsmw_droid_sans_ttf_size),
+        18.0f, &fontConfig, io.Fonts->GetGlyphRangesDefault());
+    if (!font) {
+        io.Fonts->AddFontDefault();
+        RuntimeLog("Droid Sans font initialization failed; default font used");
+    }
     ConfigureStyle();
 
     if (!ImGui_ImplWin32_Init(window) ||
@@ -2197,6 +2405,82 @@ void DrawTrafficTab() {
         "attributes are applied to every matching loaded collection.");
 }
 
+void DrawAppearanceTab() {
+    ImGui::TextUnformatted("Appearance");
+    ImGui::Separator();
+    ImGui::TextWrapped(
+        "Droid Sans is embedded in the ASI and scaled at runtime. Applying "
+        "font scale or colors does not rebuild the font atlas or resize/move "
+        "the main window.");
+
+    ImGui::SliderFloat("Font scale", &gPendingAppearance.fontScale,
+                       0.75f, 1.5f, "%.2f");
+    ImGui::TextDisabled("Base font: 18 px; displayed: %.1f px",
+                       18.0f * gPendingAppearance.fontScale);
+
+    const char *labels[kAppearanceColorCount] = {
+        "Text", "Window background", "Child/popup background",
+        "Input/frame background", "Border", "Accent",
+        "Button", "Check mark"
+    };
+    if (ImGui::BeginTable("appearance_colors", 2,
+                          ImGuiTableFlags_SizingStretchProp |
+                          ImGuiTableFlags_RowBg)) {
+        for (int index = 0; index < kAppearanceColorCount; ++index) {
+            ImGui::PushID(index);
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::TextUnformatted(labels[index]);
+            ImGui::TableSetColumnIndex(1);
+            ImGui::ColorEdit4(
+                "##color",
+                reinterpret_cast<float *>(
+                    &gPendingAppearance.colors[index]),
+                ImGuiColorEditFlags_AlphaBar |
+                ImGuiColorEditFlags_AlphaPreviewHalf |
+                ImGuiColorEditFlags_NoInputs);
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+    }
+
+    if (ImGui::Button("Apply appearance")) {
+        if (ApplyPendingAppearance())
+            SetStatus("Appearance applied and saved beside the ASI.");
+        else
+            SetStatus("Appearance applied, but the config file could not be saved.",
+                      true);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Reset appearance defaults")) {
+        RestoreDefaultAppearance();
+        if (SaveAppearanceSettings()) {
+            gPendingAppearance = gAppearanceDefaults;
+            SetStatus("Appearance defaults restored and saved.");
+        } else {
+            SetStatus("Defaults restored, but the config file could not be saved.",
+                      true);
+        }
+    }
+
+    ImGui::Spacing();
+    ImGui::TextUnformatted("Window geometry");
+    ImGui::Separator();
+    ImGui::Text("Position: %.0f, %.0f", gMainWindowPosition.x,
+                gMainWindowPosition.y);
+    ImGui::SameLine();
+    ImGui::Text("Size: %.0f x %.0f", gMainWindowSize.x,
+                gMainWindowSize.y);
+    ImGui::TextWrapped(
+        "Drag the title bar or bottom-right resize grip to change geometry. "
+        "The mod never recenters or resizes it during ordinary frames, font "
+        "changes, viewport changes, or D3D resets.");
+    if (ImGui::Button("Save window geometry now")) {
+        ImGui::SaveIniSettingsToDisk(gImGuiIniPath.c_str());
+        SetStatus("Window geometry saved beside the ASI.");
+    }
+}
+
 void DrawAboutTab() {
     ImGui::TextUnformatted("NFSMW Stat Console 2.1");
     ImGui::Separator();
@@ -2217,13 +2501,19 @@ void DrawAboutTab() {
 void DrawOverlay() {
     ImGuiViewport *viewport = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(
-        ImVec2(viewport->WorkPos.x + 24.0f,
-               viewport->WorkPos.y + 28.0f),
+        gHaveMainWindowGeometry
+            ? gMainWindowPosition
+            : ImVec2(viewport->WorkPos.x + 24.0f,
+                     viewport->WorkPos.y + 28.0f),
         ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSize(ImVec2(820.0f, 660.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(
+        gMainWindowSize, ImGuiCond_FirstUseEver);
 
     if (ImGui::Begin("NFSMW Stat Console##main", nullptr,
                      ImGuiWindowFlags_NoCollapse)) {
+        gMainWindowPosition = ImGui::GetWindowPos();
+        gMainWindowSize = ImGui::GetWindowSize();
+        gHaveMainWindowGeometry = true;
         ImGui::TextUnformatted("Performance, pursuit, and traffic controls");
         ImGui::SameLine();
         ImGui::TextDisabled("F11 hides");
@@ -2244,6 +2534,10 @@ void DrawOverlay() {
             }
             if (ImGui::BeginTabItem("Traffic")) {
                 DrawTrafficTab();
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("Appearance")) {
+                DrawAppearanceTab();
                 ImGui::EndTabItem();
             }
             if (ImGui::BeginTabItem("About")) {
