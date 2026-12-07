@@ -65,9 +65,13 @@ struct RefSpec {
     uint32_t collKey;
     void *ptr;
 };
+static_assert(sizeof(RefSpec) == 12, "x86 RefSpec packing changed");
+
+void RuntimeLog(const char *message);
 
 struct Vehicle {
     std::string name;
+    std::string vaultKey;
     nfsmw_Collection *pvehicle = nullptr;
     nfsmw_Collection *engine = nullptr;
     nfsmw_Collection *tires = nullptr;
@@ -76,6 +80,7 @@ struct Vehicle {
     nfsmw_Collection *chassis = nullptr;
     nfsmw_Collection *suspension = nullptr;
     nfsmw_Collection *induction = nullptr;
+    std::vector<nfsmw_Collection *> suspensionCandidates;
 };
 
 struct PlayerVehicleEntry {
@@ -165,6 +170,7 @@ float *WritableFloat(nfsmw_Collection *collection, const char *attribute,
 bool LoadVehicle(const std::string &name, Vehicle &vehicle) {
     Vehicle loaded;
     loaded.name = name;
+    loaded.vaultKey = name;
     loaded.pvehicle = Find("pvehicle", name.c_str());
     if (!loaded.pvehicle)
         return false;
@@ -178,13 +184,40 @@ bool LoadVehicle(const std::string &name, Vehicle &vehicle) {
         loaded.chassis = Linked(loaded.pvehicle, "ecar");
     if (!loaded.chassis)
         loaded.chassis = Find("chassis", name.c_str());
-    loaded.suspension = Linked(loaded.pvehicle, "suspension");
-    if (!loaded.suspension)
-        loaded.suspension = Find("suspension", name.c_str());
-    if (!loaded.suspension)
-        loaded.suspension = Find("suspension", "default");
-    if (!loaded.suspension)
-        loaded.suspension = Find("suspension", "player");
+    const auto addSuspension = [&](nfsmw_Collection *collection) {
+        if (!collection)
+            return;
+        if (std::find(
+                loaded.suspensionCandidates.begin(),
+                loaded.suspensionCandidates.end(), collection) ==
+            loaded.suspensionCandidates.end())
+            loaded.suspensionCandidates.push_back(collection);
+    };
+    for (const char *attribute : {
+             "suspension", "front_suspension", "rear_suspension",
+             "suspensions"}) {
+        addSuspension(Linked(loaded.pvehicle, attribute));
+    }
+    const RefSpec *suspensionRef =
+        static_cast<const RefSpec *>(
+            Attribute(loaded.pvehicle, "suspension"));
+    if (IsReadable(suspensionRef, sizeof(RefSpec))) {
+        char message[224] = {};
+        std::snprintf(
+            message, sizeof(message),
+            "Suspension RefSpec vehicle=%s class=0x%08X "
+            "collection=0x%08X ptr=0x%p",
+            name.c_str(),
+            suspensionRef->classKey, suspensionRef->collKey,
+            suspensionRef->ptr);
+        RuntimeLog(message);
+    }
+    for (const char *collectionName : {
+             name.c_str(), "default", "player"}) {
+        addSuspension(Find("suspension", collectionName));
+    }
+    loaded.suspension = loaded.suspensionCandidates.empty()
+        ? nullptr : loaded.suspensionCandidates.front();
     loaded.induction = Linked(loaded.pvehicle, "induction");
     if (!loaded.induction && loaded.engine)
         loaded.induction = Linked(loaded.engine, "induction");
@@ -607,6 +640,7 @@ struct StatEdit {
     float delta = 0.0f;
     bool available = false;
     bool hasOriginal = false;
+    std::string diagnostic;
 };
 
 std::vector<nfsmw_Collection *> StatCollections(Vehicle &vehicle,
@@ -625,7 +659,11 @@ std::vector<nfsmw_Collection *> StatCollections(Vehicle &vehicle,
     append(kCollectionTires, vehicle.tires);
     append(kCollectionTransmission, vehicle.transmission);
     append(kCollectionChassis, vehicle.chassis);
-    append(kCollectionSuspension, vehicle.suspension);
+    if (mask & kCollectionSuspension) {
+        for (nfsmw_Collection *collection : vehicle.suspensionCandidates)
+            append(kCollectionSuspension, collection);
+        append(kCollectionSuspension, vehicle.suspension);
+    }
     append(kCollectionInduction, vehicle.induction);
     append(kCollectionDamage, vehicle.damage);
     return collections;
@@ -683,9 +721,15 @@ bool SetTunableStat(Vehicle &vehicle, const TunableStat &stat, float value) {
                 written = SetTripleX(collection, attribute, value);
                 break;
             case kShapeFlexible:
-                written = SetPairAverage(collection, attribute, value) ||
-                    SetNumeric(collection, attribute, stat.index, value) ||
-                    SetTripleX(collection, attribute, value);
+                {
+                    float pairValue = 0.0f;
+                    if (GetPairAverage(collection, attribute, pairValue))
+                        written = SetPairAverage(collection, attribute, value);
+                    else
+                        written = SetNumeric(
+                            collection, attribute, stat.index, value) ||
+                            SetTripleX(collection, attribute, value);
+                }
                 break;
             case kShapeNumeric:
                 written = SetNumeric(collection, attribute, stat.index, value);
@@ -702,6 +746,30 @@ bool SetTunableStat(Vehicle &vehicle, const TunableStat &stat, float value) {
         }
     }
     return false;
+}
+
+bool CanWriteTunableStat(Vehicle &vehicle, const TunableStat &stat) {
+    float current = 0.0f;
+    if (!GetTunableStat(vehicle, stat, current))
+        return false;
+    for (nfsmw_Collection *collection :
+         StatCollections(vehicle, stat.collections)) {
+        for (const char *attribute : stat.attributes) {
+            void *pointer = Attribute(collection, attribute, stat.index);
+            if (stat.shape == kShapePairAverage ||
+                stat.shape == kShapeFlexible)
+                pointer = Attribute(collection, attribute, 0);
+            const size_t bytes =
+                stat.shape == kShapeTripleX ? sizeof(TripleVec) :
+                (stat.shape == kShapePairAverage ||
+                 stat.shape == kShapeFlexible) ? sizeof(AxlePair) :
+                sizeof(float);
+            if (IsWritable(pointer, bytes))
+                return true;
+        }
+    }
+    return stat.shape == kShapePeakTorque &&
+        GetAcceleration(vehicle, current);
 }
 
 std::array<StatEdit, kChassisStatCount> gChassisEdits;
@@ -977,6 +1045,15 @@ size_t RefreshTunableEdits(Vehicle &vehicle,
         StatEdit &edit = edits[index];
         edit.available =
             GetTunableStat(vehicle, stats[index], edit.value);
+        edit.available =
+            edit.available &&
+            CanWriteTunableStat(vehicle, stats[index]);
+        if (!edit.available)
+            edit.diagnostic =
+                "No linked collection exposes both a readable value "
+                "and safe writable target.";
+        else
+            edit.diagnostic.clear();
         if (edit.available) {
             if (captureOriginal || !edit.hasOriginal)
                 edit.original = edit.value;
@@ -1192,6 +1269,11 @@ bool GetMultiAttr(const char *collectionClass,
     return false;
 }
 
+const char *const kAiCollections[] = {
+    "default", "racer", "boss", "drag", "sprint", "circuit",
+    "catchup", "cops", "cop", "traffic"
+};
+
 struct NumericTarget {
     nfsmw_Collection *collection;
     const char *attribute;
@@ -1244,6 +1326,73 @@ bool SetMultiAttr(const char *collectionClass,
                   targets.size(), collectionClass);
     RuntimeLog(message);
     return true;
+}
+
+bool GetAiAttr(std::initializer_list<const char *> attributes, float &out) {
+    const char *classes[] = {"aivehicle", "racetable"};
+    for (const char *collectionClass : classes) {
+        for (const char *collectionName : kAiCollections) {
+            if (GetMultiAttr(
+                    collectionClass, {collectionName}, attributes, out))
+                return true;
+        }
+    }
+    return false;
+}
+
+bool SetAiAttr(std::initializer_list<const char *> attributes, float value) {
+    bool any = false;
+    const char *classes[] = {"aivehicle", "racetable"};
+    for (const char *collectionClass : classes) {
+        for (const char *collectionName : kAiCollections) {
+            any = SetMultiAttr(
+                      collectionClass, {collectionName},
+                      attributes, value) || any;
+        }
+    }
+    return any;
+}
+
+bool CanWriteAiCollection(
+        const char *collectionClass,
+        const char *collectionName,
+        std::initializer_list<const char *> attributes) {
+    nfsmw_Collection *collection =
+        Find(collectionClass, collectionName);
+    if (!collection)
+        return false;
+    for (const char *attribute : attributes) {
+        if (IsWritable(
+                Attribute(collection, attribute), sizeof(float)))
+            return true;
+    }
+    return false;
+}
+
+bool CanWriteAiId(const char *id) {
+    std::initializer_list<const char *> attributes;
+    if (std::strcmp(id, "ai_catchup") == 0)
+        attributes = {"CatchUp", "CATCH_UP"};
+    else if (std::strcmp(id, "ai_integral") == 0)
+        attributes = {"CatchUpIntegral", "CATCH_UP_INTEGRAL"};
+    else if (std::strcmp(id, "ai_derivative") == 0)
+        attributes = {"CatchUpDerivative", "CATCH_UP_DERIVATIVE"};
+    else if (std::strcmp(id, "ai_spread") == 0)
+        attributes = {"CatchUpSpread", "CATCH_UP_SPREAD"};
+    else if (std::strcmp(id, "ai_shortcut_max") == 0)
+        attributes = {"ShortcutMaxChance", "SHORTCUT_MAX_CHANCE"};
+    else if (std::strcmp(id, "ai_shortcut_min") == 0)
+        attributes = {"ShortcutMinChance", "SHORTCUT_MIN_CHANCE"};
+    else
+        return true;
+
+    const char *classes[] = {"aivehicle", "racetable"};
+    for (const char *collectionClass : classes)
+        for (const char *name : kAiCollections)
+            if (CanWriteAiCollection(
+                    collectionClass, name, attributes))
+                return true;
+    return false;
 }
 
 template <size_t N>
@@ -1310,10 +1459,6 @@ bool SetAllCopScalar(const char *const *attributes, size_t count,
 const char *const kHeatCollections[] = {
     "heatlevel1", "heatlevel2", "heatlevel3", "heatlevel4",
     "heatlevel5", "heatlevel6", "heatlevel7", "default"
-};
-const char *const kAiCollections[] = {
-    "default", "racer", "boss", "drag", "sprint", "circuit",
-    "catchup", "cops", "cop", "traffic"
 };
 const char *const kTrafficCollections[] = {
     "default", "traffic", "city", "highway", "coastal", "college",
@@ -1535,70 +1680,40 @@ const ExternalStat kTrafficStats[] = {
 };
 
 bool GetAiCatchup(float &out) {
-    return GetMultiAttr("aivehicle", kAiCollections,
-        {"CatchUp", "CATCH_UP"}, out);
+    return GetAiAttr({"CatchUp", "CATCH_UP"}, out);
 }
 bool SetAiCatchup(float value) {
-    bool any = false;
-    for (const char *name : kAiCollections)
-        any = SetMultiAttr("aivehicle", {name},
-            {"CatchUp", "CATCH_UP"}, value) || any;
-    return any;
+    return SetAiAttr({"CatchUp", "CATCH_UP"}, value);
 }
 bool GetAiCatchupIntegral(float &out) {
-    return GetMultiAttr("aivehicle", kAiCollections,
-        {"CatchUpIntegral", "CATCH_UP_INTEGRAL"}, out);
+    return GetAiAttr({"CatchUpIntegral", "CATCH_UP_INTEGRAL"}, out);
 }
 bool SetAiCatchupIntegral(float value) {
-    bool any = false;
-    for (const char *name : kAiCollections)
-        any = SetMultiAttr("aivehicle", {name},
-            {"CatchUpIntegral", "CATCH_UP_INTEGRAL"}, value) || any;
-    return any;
+    return SetAiAttr({"CatchUpIntegral", "CATCH_UP_INTEGRAL"}, value);
 }
 bool GetAiCatchupDerivative(float &out) {
-    return GetMultiAttr("aivehicle", kAiCollections,
-        {"CatchUpDerivative", "CATCH_UP_DERIVATIVE"}, out);
+    return GetAiAttr({"CatchUpDerivative", "CATCH_UP_DERIVATIVE"}, out);
 }
 bool SetAiCatchupDerivative(float value) {
-    bool any = false;
-    for (const char *name : kAiCollections)
-        any = SetMultiAttr("aivehicle", {name},
-            {"CatchUpDerivative", "CATCH_UP_DERIVATIVE"}, value) || any;
-    return any;
+    return SetAiAttr({"CatchUpDerivative", "CATCH_UP_DERIVATIVE"}, value);
 }
 bool GetAiCatchupSpread(float &out) {
-    return GetMultiAttr("aivehicle", kAiCollections,
-        {"CatchUpSpread", "CATCH_UP_SPREAD"}, out);
+    return GetAiAttr({"CatchUpSpread", "CATCH_UP_SPREAD"}, out);
 }
 bool SetAiCatchupSpread(float value) {
-    bool any = false;
-    for (const char *name : kAiCollections)
-        any = SetMultiAttr("aivehicle", {name},
-            {"CatchUpSpread", "CATCH_UP_SPREAD"}, value) || any;
-    return any;
+    return SetAiAttr({"CatchUpSpread", "CATCH_UP_SPREAD"}, value);
 }
 bool GetAiShortcutMax(float &out) {
-    return GetMultiAttr("aivehicle", kAiCollections,
-        {"ShortcutMaxChance", "SHORTCUT_MAX_CHANCE"}, out);
+    return GetAiAttr({"ShortcutMaxChance", "SHORTCUT_MAX_CHANCE"}, out);
 }
 bool SetAiShortcutMax(float value) {
-    bool any = false;
-    for (const char *name : kAiCollections)
-        any = SetMultiAttr("aivehicle", {name},
-            {"ShortcutMaxChance", "SHORTCUT_MAX_CHANCE"}, value) || any;
-    return any;
+    return SetAiAttr({"ShortcutMaxChance", "SHORTCUT_MAX_CHANCE"}, value);
 }
 bool GetAiShortcutMin(float &out) {
-    return GetMultiAttr("aivehicle", kAiCollections,
-        {"ShortcutMinChance", "SHORTCUT_MIN_CHANCE"}, out);
+    return GetAiAttr({"ShortcutMinChance", "SHORTCUT_MIN_CHANCE"}, out);
 }
 bool SetAiShortcutMin(float value) {
-    bool any = false;
-    for (const char *name : kAiCollections)
-        any = SetMultiAttr("aivehicle", {name},
-            {"ShortcutMinChance", "SHORTCUT_MIN_CHANCE"}, value) || any;
-    return any;
+    return SetAiAttr({"ShortcutMinChance", "SHORTCUT_MIN_CHANCE"}, value);
 }
 
 const ExternalStat kAiRacerStats[] = {
@@ -1657,6 +1772,12 @@ void RefreshExternalEdits(const ExternalStat *stats, size_t count,
     for (size_t index = 0; index < count; ++index) {
         StatEdit &edit = edits[index];
         edit.available = stats[index].get(edit.value);
+        if (std::strncmp(stats[index].id, "ai_", 3) == 0)
+            edit.available =
+                edit.available && CanWriteAiId(stats[index].id);
+        edit.diagnostic = edit.available
+            ? ""
+            : "No readable/writable named collection currently resolves.";
         if (edit.available) {
             if (captureOriginal || !edit.hasOriginal)
                 edit.original = edit.value;
@@ -2392,7 +2513,10 @@ void DrawTunableTable(const char *tableId,
             ImGui::TableSetColumnIndex(0);
             ImGui::TextUnformatted(stat.label);
             if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("%s", stat.description);
+                ImGui::SetTooltip(
+                    "%s%s%s", stat.description,
+                    edit.diagnostic.empty() ? "" : "\n\nUnavailable: ",
+                    edit.diagnostic.c_str());
             ImGui::TableSetColumnIndex(1);
             ImGui::BeginDisabled(!edit.available);
             ImGui::PushItemWidth(-1.0f);
@@ -2544,6 +2668,14 @@ void DrawPlayerTab() {
         return;
     }
     ImGui::Text("Loaded: %s", gPlayer.name.c_str());
+    ImGui::SameLine();
+    ImGui::BeginDisabled(true);
+    ImGui::Button("Reset vehicle");
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip(
+            "Disabled: the bundled SDK exposes ResetCar::Construct, but no "
+            "verified command that safely resets the active player vehicle.");
 
     if (ImGui::BeginTabBar("player_categories")) {
         if (ImGui::BeginTabItem("Overview")) {
@@ -2556,6 +2688,22 @@ void DrawPlayerTab() {
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("Suspension")) {
+            if (ImGui::Button("Rescan linked suspension")) {
+                Vehicle refreshed;
+                if (LoadVehicle(gPlayer.vaultKey, refreshed)) {
+                    gPlayer = std::move(refreshed);
+                } else {
+                    SetStatus("Suspension collection reload failed.", true);
+                }
+                RefreshTunableEdits(
+                    gPlayer, kSuspensionStats, kSuspensionStatCount,
+                    gSuspensionEdits.data(), false);
+                SetStatus("Linked suspension collections rescanned.");
+            }
+            ImGui::TextWrapped(
+                "Hover a gray row to see the resolution reason. Fallbacks: "
+                "pvehicle suspension refs, exact vehicle collection, default, "
+                "then player.");
             DrawTunableTable("suspension_stats", kSuspensionStats,
                              kSuspensionStatCount, gSuspensionEdits.data());
             ImGui::EndTabItem();
@@ -2610,7 +2758,10 @@ void DrawExternalTable(const char *tableId,
             ImGui::TableSetColumnIndex(0);
             ImGui::TextUnformatted(stat.label);
             if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("%s", stat.description);
+                ImGui::SetTooltip(
+                    "%s%s%s", stat.description,
+                    edit.diagnostic.empty() ? "" : "\n\nUnavailable: ",
+                    edit.diagnostic.c_str());
             ImGui::TableSetColumnIndex(1);
             ImGui::BeginDisabled(!edit.available);
             if (stat.isBoolean) {
@@ -2749,12 +2900,35 @@ void DrawPoliceTab() {
 void DrawAiRacersTab() {
     ImGui::TextUnformatted("AI racers");
     ImGui::Separator();
+    std::vector<std::string> resolvedTargets;
+    for (const char *collectionClass : {"aivehicle", "racetable"})
+        for (const char *name : kAiCollections)
+            if (Find(collectionClass, name))
+                resolvedTargets.push_back(
+                    std::string(collectionClass) + ":" + name);
     if (!gAiRacerEdits[0].hasOriginal)
         RefreshExternalEdits(kAiRacerStats, kAiRacerStatCount,
                              gAiRacerEdits.data(), true);
-    if (ImGui::Button("Reload AI values"))
+    if (ImGui::Button("Rescan loaded AI collections"))
         RefreshExternalEdits(kAiRacerStats, kAiRacerStatCount,
                              gAiRacerEdits.data(), false);
+    ImGui::SameLine();
+    ImGui::TextDisabled("%zu loaded target(s)", resolvedTargets.size());
+    if (!resolvedTargets.empty()) {
+        ImGui::SetNextItemWidth(300.0f);
+        if (ImGui::BeginCombo(
+                "Resolved AI target",
+                resolvedTargets.front().c_str())) {
+            for (const std::string &target : resolvedTargets) {
+                ImGui::Selectable(target.c_str(), false);
+            }
+            ImGui::EndCombo();
+        }
+    }
+    ImGui::TextWrapped(
+        "AI controls write all resolved named aivehicle/racetable targets. "
+        "Rows stay disabled until both a readable value and a writable "
+        "attribute pointer are present. Hover a row for its reason.");
     DrawExternalTable("ai_racer_stats", kAiRacerStats,
                       kAiRacerStatCount, gAiRacerEdits.data());
 

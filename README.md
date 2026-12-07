@@ -66,7 +66,24 @@ pair and scalar storage shapes. Every AI Racer control resolves only named
 `aivehicle` collections and logs how many writable targets were found or why
 the apply failed.
 
+The Suspension tab now tries all linked/front/rear suspension references, then
+the exact vehicle, `default`, and `player` collections. Its resolver validates a
+readable value and a writable target before enabling each row; hover a disabled
+row for the reason or use **Rescan linked suspension**.
+
+AI Racer values are rescanned from both `aivehicle` and `racetable` classes.
+The tab lists the currently resolved named collections and adds
+**Rescan loaded AI collections**. An AI row is disabled unless at least one
+attribute pointer is both readable and writable; writes log the number of
+actual targets updated.
+
 ## Paint limitation
+
+The **Reset vehicle** control is intentionally disabled: the bundled SDK
+exposes `ResetCar::Construct`, which creates a reset behavior from a
+`BehaviorParams`, but does not expose a verified command or message that safely
+resets the active player. Injecting/constructing that behavior without the
+game-owned parameter/state object is unsafe.
 
 The SDK verifies `CarSlotId_BasePaint`, `CarSlotId_WindowTint`,
 `RideInfo::GetPart`, and `RideInfo::SetRandomPaint`, but `CarPart` stores part
