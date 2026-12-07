@@ -27,8 +27,9 @@ The overlay is rendered through the game's Direct3D 9 EndScene hook and contains
   heat, respawn time, the SkipFE police toggle, plus per-vehicle access to
   linked mass, health, torque, grip, steering, engine RPM/speed limiter,
   all gear-efficiency/ratio slots, and induction/boost values.
-- **AI Racers** — catch-up gain/integral/derivative/spread and maximum/minimum
-  shortcut chance, plus the existing force/release AI-control actions.
+- **AI Racers** — one catch-up enable toggle. Disabling snapshots and zeros the
+  verified CatchUp, CatchUpIntegral, CatchUpDerivative, and CatchUpSpread
+  attributes; newly loaded target collections are picked up automatically.
 - **Traffic** — density, SkipFE traffic toggle, street speed, and highway
   speed.
 - **Paint** — preview-only HSV body paint and window-tint picker. Live Apply is
@@ -72,10 +73,10 @@ readable value and a writable target before enabling each row; hover a disabled
 row for the reason or use **Rescan linked suspension**.
 
 AI Racer values are rescanned from both `aivehicle` and `racetable` classes.
-The tab lists the currently resolved named collections and adds
-**Rescan loaded AI collections**. An AI row is disabled unless at least one
-attribute pointer is both readable and writable; writes log the number of
-actual targets updated.
+The tab exposes a single **Enable AI racer catch-up** toggle. Disabling stores
+each resolved pointer's original value and sets all four catch-up attributes
+to zero; enabling restores those snapshots. A one-second lifecycle check
+discovers newly recreated targets and writes only values not already zero.
 
 ## Paint limitation
 

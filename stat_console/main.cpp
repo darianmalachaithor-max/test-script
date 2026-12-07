@@ -33,6 +33,7 @@
 #include <map>
 #include <string>
 #include <unordered_set>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -523,9 +524,21 @@ const TunableStat kChassisStats[] = {
 };
 
 const TunableStat kSuspensionStats[] = {
-    {"ride_height", "Ride height", "Ground clearance and body ride height", kCollectionSuspension | kCollectionPlayer, {"RIDE_HEIGHT", "RIDEHEIGHT"}, 0, kShapeFlexible, 0.5f},
-    {"spring_stiffness", "Spring stiffness", "Main coil spring rate", kCollectionSuspension, {"SPRING_STIFFNESS", "SPRINGSTIFFNESS"}, 0, kShapeFlexible, 25.0f},
-    {"shock_stiffness", "Shock stiffness", "Shock absorber damping rate", kCollectionSuspension, {"SHOCK_STIFFNESS", "SHOCKSTIFFNESS", "SHOCK_EXT_STIFFNESS"}, 0, kShapeFlexible, 2.0f},
+    {"ride_height", "Ride height", "Ground clearance and body ride height",
+        kCollectionSuspension | kCollectionPlayer | kCollectionChassis,
+        {"RIDE_HEIGHT", "RIDEHEIGHT", "ride_height",
+         "RIDE_HEIGHT_FRONT", "RIDE_HEIGHT_REAR"},
+        0, kShapeFlexible, 0.5f},
+    {"spring_stiffness", "Spring stiffness", "Main coil spring rate",
+        kCollectionSuspension | kCollectionChassis,
+        {"SPRING_STIFFNESS", "SPRINGSTIFFNESS", "SPRING_RATE",
+         "SPRING_STIFF", "SPRING"},
+        0, kShapeFlexible, 25.0f},
+    {"shock_stiffness", "Shock stiffness", "Shock absorber damping rate",
+        kCollectionSuspension | kCollectionChassis,
+        {"SHOCK_STIFFNESS", "SHOCKSTIFFNESS", "SHOCK_RATE",
+         "SHOCK_STIFF", "SHOCK_DIGRESSION", "SHOCK"},
+        0, kShapeFlexible, 2.0f},
 };
 
 const TunableStat kHandlingStats[] = {
@@ -1735,6 +1748,104 @@ constexpr size_t kAiRacerStatCount =
 std::array<StatEdit, kPoliceStatCount> gPoliceEdits;
 std::array<StatEdit, kTrafficStatCount> gTrafficEdits;
 std::array<StatEdit, kAiRacerStatCount> gAiRacerEdits;
+bool gAiCatchupDisabled = false;
+DWORD gAiCatchupCheckTick = 0;
+std::unordered_map<void *, float> gAiCatchupOriginals;
+
+const char *const kAiCatchupAttributes[] = {
+    "CatchUp", "CatchUpIntegral",
+    "CatchUpDerivative", "CatchUpSpread"
+};
+
+size_t SyncAiCatchupState(bool disable, bool forceApply = false) {
+    size_t targets = 0;
+    size_t written = 0;
+    std::unordered_set<void *> currentPointers;
+    const char *classes[] = {"aivehicle", "racetable"};
+    for (const char *collectionClass : classes) {
+        for (const char *collectionName : kAiCollections) {
+            nfsmw_Collection *collection =
+                Find(collectionClass, collectionName);
+            if (!collection)
+                continue;
+            for (const char *attribute : kAiCatchupAttributes) {
+                void *raw = Attribute(collection, attribute, 0);
+                float *value = static_cast<float *>(raw);
+                if (!IsReadable(value, sizeof(float)) ||
+                    !IsWritable(value, sizeof(float)) ||
+                    !std::isfinite(*value))
+                    continue;
+                if (!currentPointers.insert(raw).second)
+                    continue;
+                ++targets;
+                if (disable) {
+                    auto original =
+                        gAiCatchupOriginals.find(raw);
+                    if (original == gAiCatchupOriginals.end())
+                        original = gAiCatchupOriginals.emplace(
+                            raw, *value).first;
+                    if (forceApply || *value != 0.0f) {
+                        *value = 0.0f;
+                        ++written;
+                    }
+                } else {
+                    auto original =
+                        gAiCatchupOriginals.find(raw);
+                    if (original == gAiCatchupOriginals.end())
+                        continue;
+                    if (*value != original->second) {
+                        *value = original->second;
+                        ++written;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!disable) {
+        for (auto entry = gAiCatchupOriginals.begin();
+             entry != gAiCatchupOriginals.end();) {
+            if (!currentPointers.count(entry->first))
+                entry = gAiCatchupOriginals.erase(entry);
+            else
+                ++entry;
+        }
+    }
+
+    char message[224] = {};
+    std::snprintf(
+        message, sizeof(message),
+        "AI catch-up %s: %zu target(s), %zu changed, %zu snapshot(s)",
+        disable ? "disabled" : "enabled/restored",
+        targets, written, gAiCatchupOriginals.size());
+    RuntimeLog(message);
+    return targets;
+}
+
+void SetAiCatchupEnabled(bool enabled) {
+    gAiCatchupDisabled = !enabled;
+    gAiCatchupCheckTick = GetTickCount();
+    const size_t targets =
+        SyncAiCatchupState(!enabled, true);
+    if (!enabled)
+        SetStatus(targets
+                      ? "AI racer catch-up disabled."
+                      : "Catch-up disabled, but no AI targets are loaded yet.");
+    else
+        SetStatus(targets
+                      ? "AI racer catch-up values restored."
+                      : "Catch-up enabled; originals wait for current targets.");
+}
+
+void TickAiCatchupLifecycle() {
+    if (!gAiCatchupDisabled)
+        return;
+    const DWORD now = GetTickCount();
+    if (static_cast<LONG>(now - gAiCatchupCheckTick) < 1000)
+        return;
+    gAiCatchupCheckTick = now;
+    SyncAiCatchupState(true, false);
+}
 
 void RefreshExternalEdits(const ExternalStat *stats, size_t count,
                           StatEdit *edits, bool captureOriginal);
@@ -2900,37 +3011,20 @@ void DrawPoliceTab() {
 void DrawAiRacersTab() {
     ImGui::TextUnformatted("AI racers");
     ImGui::Separator();
-    std::vector<std::string> resolvedTargets;
-    for (const char *collectionClass : {"aivehicle", "racetable"})
-        for (const char *name : kAiCollections)
-            if (Find(collectionClass, name))
-                resolvedTargets.push_back(
-                    std::string(collectionClass) + ":" + name);
-    if (!gAiRacerEdits[0].hasOriginal)
-        RefreshExternalEdits(kAiRacerStats, kAiRacerStatCount,
-                             gAiRacerEdits.data(), true);
-    if (ImGui::Button("Rescan loaded AI collections"))
-        RefreshExternalEdits(kAiRacerStats, kAiRacerStatCount,
-                             gAiRacerEdits.data(), false);
-    ImGui::SameLine();
-    ImGui::TextDisabled("%zu loaded target(s)", resolvedTargets.size());
-    if (!resolvedTargets.empty()) {
-        ImGui::SetNextItemWidth(300.0f);
-        if (ImGui::BeginCombo(
-                "Resolved AI target",
-                resolvedTargets.front().c_str())) {
-            for (const std::string &target : resolvedTargets) {
-                ImGui::Selectable(target.c_str(), false);
-            }
-            ImGui::EndCombo();
-        }
-    }
+    bool enabled = !gAiCatchupDisabled;
+    if (ImGui::Checkbox("Enable AI racer catch-up", &enabled))
+        SetAiCatchupEnabled(enabled);
     ImGui::TextWrapped(
-        "AI controls write all resolved named aivehicle/racetable targets. "
-        "Rows stay disabled until both a readable value and a writable "
-        "attribute pointer are present. Hover a row for its reason.");
-    DrawExternalTable("ai_racer_stats", kAiRacerStats,
-                      kAiRacerStatCount, gAiRacerEdits.data());
+        "Disabling snapshots and zeros CatchUp, CatchUpIntegral, "
+        "CatchUpDerivative, and CatchUpSpread in all currently resolved "
+        "aivehicle/racetable collections. New race targets are detected and "
+        "updated once as they appear. Enabling restores every snapshot.");
+    if (ImGui::Button("Rescan catch-up targets"))
+        SyncAiCatchupState(gAiCatchupDisabled, true);
+    ImGui::SameLine();
+    ImGui::TextDisabled(
+        "%zu remembered target value(s)",
+        gAiCatchupOriginals.size());
 
     ImGui::Spacing();
     ImGui::TextUnformatted("Player AI ownership");
@@ -3271,6 +3365,7 @@ void OnEndScene(void *rawDevice) {
         return;
     }
 
+    TickAiCatchupLifecycle();
     PollHotkey();
     if (!gVisible) {
         if (gDetailedFrameLogs > 0) {
