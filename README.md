@@ -8,14 +8,28 @@ interaction. Built on the vendored nfsmw-2005-sdk and Dear ImGui 1.91.6.
 
 The overlay is rendered through the game's Direct3D 9 EndScene hook and contains:
 
-- **Player** — detect or enter a vehicle collection, display its live values,
-  set absolute values, or apply signed deltas for mass, peak torque,
-  grip, steering, and final gear.
-- **Police** — scan the known police collections and apply mass or health
-  deltas. Shared damage collections are updated only once.
-- **AI & Traffic** — read/apply the SkipFE police/traffic toggles and traffic
-  density, or force/release player AI control through verified game functions.
-- **About** — hotkey and shared-vault behavior notes.
+- **Player > Overview** — quick mass, peak torque, combined grip, steering,
+  final gear, and braking controls. Detailed values can be set, adjusted by a
+  signed delta, or reset to the value captured by the current vehicle scan.
+- **Player > Chassis** — aero CG/coefficient, drag coefficient, front axle,
+  front weight bias, render motion, track width, wheelbase, and mass.
+- **Player > Suspension** — ride height, spring stiffness, and shock stiffness.
+- **Player > Handling** — aspect ratio, dynamic grip, grip scale, rim size,
+  section width, static grip, steering, yaw control, and yaw speed.
+- **Player > Engine** — engine braking, flywheel mass, idle, max RPM, redline,
+  speed limiter, and peak torque.
+- **Player > Transmission** — clutch slip, differential, final gear, three
+  gear-efficiency entries, seven gear ratios, optimal shift, shift speed,
+  torque converter, and torque split.
+- **Player > Turbo** — high/low boost, PSI, spool response, spool-down time,
+  spool-up time, and vacuum.
+- **Police** — cop mass, health, damage multiplier, ram-force multiplier, max
+  heat, respawn time, and the SkipFE police toggle.
+- **AI Racers** — catch-up gain/integral/derivative/spread and maximum/minimum
+  shortcut chance, plus the existing force/release AI-control actions.
+- **Traffic** — density, SkipFE traffic toggle, street speed, and highway
+  speed.
+- **About** — hotkey, category, reset, and shared-vault behavior notes.
 
 The menu captures mouse and keyboard window messages while visible so text
 entry and controls are usable without interacting with the game's menus.
@@ -31,6 +45,7 @@ Stat values live in the engine's attribute database:
 | Steering / turn | `tires.STEERING` |
 | Final gear | `transmission.FINAL_GEAR` |
 | Police health | `damagespecs.HIT_POINTS` |
+| Array values | Explicit indexes for transmission efficiency/ratio slots |
 
 All writes are checked for readable/writable memory and finite values before
 mutation. Multi-point and bulk updates validate the complete target set first
@@ -43,8 +58,52 @@ to avoid partial writes caused by bad addresses.
 2. Copy `NFSMWStatConsole.asi` to the game's `scripts/` directory.
 3. Start the game and press **F11**.
 
-No external ImGui runtime files are required. Dear ImGui and its Win32/DirectX 9
-backends are vendored under `extern/imgui/`.
+Install **only `NFSMWStatConsole.asi`** for an ASI-loader setup. Do not also copy
+`NFSMWStatConsole.dll`; the `.asi` is the complete Win32 module with the static
+MSVC runtime and all ImGui code linked in. The DLL output is retained only for
+BepInEx/native-loader workflows. Dear ImGui and its Win32/DirectX 9 backends
+are vendored under `extern/imgui/`.
+
+The menu starts hidden. **F11** shows it and then edge-toggles it on/off.
+Holding F11 does not repeatedly toggle the overlay. Mouse and keyboard input
+are captured only while the menu is visible, and D3D9 Reset/device changes do
+not alter the visibility state.
+
+## Troubleshooting no-overlay loads
+
+The ASI writes a small, event-only `NFSMWStatConsole.log` beside the ASI. It
+does not log every frame. A healthy load reaches these events in order:
+
+```text
+ASI plugin main entered in speed.exe
+D3D9 hook worker waiting for a live device
+D3D9 Present hook installed
+D3D9 first render callback received device=0x...
+D3D loading indicator drawn before ImGui backend ready
+Win32 window subclass installed
+WndProc is authoritative F11 source hwnd=0x... thread=...
+ImGui Win32/DX9 initialized hwnd=0x... device=0x...
+WndProc: F11 overlay visible
+ImGui overlay frame valid=1 draw_lists=... vertices=... indices=...
+ImGui DX9 DrawData submitted in owned Present scene
+```
+
+`EndScene hook installed` is a valid fallback for a title/device path where the
+Present slot cannot be patched. While the D3D callback exists but ImGui is not
+ready, three cyan/orange bars appear at the top center of the game window.
+The subclassed game-window `WndProc` is the only authoritative F11 source.
+`GetAsyncKeyState` is used only until the WndProc has observed its first F11
+message. This prevents duplicate physical-key events from toggling the menu
+more than once.
+
+If the file is absent, the ASI loader did not load the module or the game
+executable did not pass the `speed.exe` target check. If it stops at `waiting
+for a live device`, verify the expected 32-bit retail executable and ASI
+loader. No render callback means the chosen Present/EndScene vtable is not being
+called. A callback but no `ImGui ... initialized` line means window/backend
+initialization failed; the three-bar indicator should remain visible. If
+`ImGui first overlay frame rendered` is absent after pressing F11, check the
+F11 source log and DrawData counts. Keep the log with the ASI when reporting.
 
 ## Build
 
