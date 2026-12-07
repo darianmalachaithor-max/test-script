@@ -24,7 +24,9 @@ The overlay is rendered through the game's Direct3D 9 EndScene hook and contains
 - **Player > Turbo** — high/low boost, PSI, spool response, spool-down time,
   spool-up time, and vacuum.
 - **Police** — cop mass, health, damage multiplier, ram-force multiplier, max
-  heat, respawn time, and the SkipFE police toggle.
+  heat, respawn time, the SkipFE police toggle, plus per-vehicle access to
+  linked mass, health, torque, grip, steering, engine RPM/speed limiter,
+  all gear-efficiency/ratio slots, and induction/boost values.
 - **AI Racers** — catch-up gain/integral/derivative/spread and maximum/minimum
   shortcut chance, plus the existing force/release AI-control actions.
 - **Traffic** — density, SkipFE traffic toggle, street speed, and highway
@@ -36,6 +38,13 @@ The overlay is rendered through the game's Direct3D 9 EndScene hook and contains
 The menu captures mouse and keyboard window messages while visible so text
 entry and controls are usable without interacting with the game's menus.
 Press **F11** again to return control to the game.
+
+Data tables use fixed initial column widths rather than content-proportional
+stretch sizing, so DELTA and other boundaries do not recalculate when digits
+change. Drag any vertical table border to resize that column; drag the short
+horizontal grip below a table to change all of its row heights. Both column
+geometry and row heights persist beside the ASI and change only from an
+explicit drag or a reset action.
 
 Stat values live in the engine's attribute database:
 
