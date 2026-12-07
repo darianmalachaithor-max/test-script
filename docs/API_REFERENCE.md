@@ -240,10 +240,15 @@ needs **no d3d9.lib / no DirectX headers** (stays kernel32-only). The
 callback gets the raw `IDirect3DDevice9*` (cast it yourself if you
 include `<d3d9.h>` for ImGui/drawing).
 
-- `nfsmw_d3d9_install(endscene_cb, reset_cb)` — spins until the engine
-  device is live, then VMT-hooks `EndScene` (every presented frame) and
-  optionally `Reset` (window resize: `cb(dev,0)` pre, `cb(dev,1)` post).
+- `nfsmw_d3d9_install(endscene_cb, reset_cb)` — continuously monitors the
+  engine device/vtable, hooks both `Present` and `EndScene`, repairs safe
+  removals, and selects the recurring callback so the consumer runs once per
+  frame. It also hooks optional `Reset` (`cb(dev,0)` pre, `cb(dev,1)` post).
   `reset_cb` may be `NULL`. Idempotent.
+- `nfsmw_d3d9_install_present(frame_cb, reset_cb, status_cb)` — same
+  persistent dual-slot monitor with faster Present fallback and callback
+  diagnostics. The status callback receives a message and the current device
+  pointer, including first/periodic callback heartbeats and slot/device changes.
 - `nfsmw::on_endscene([](void* dev){ ... })` — C++ convenience.
 - Device global `NFSMW_D3D9_DEVICE_PTR` (0x00982BDC) +
   `NFSMW_D3D9_VT_ENDSCENE/RESET/PRESENT` slot indices are overridable.

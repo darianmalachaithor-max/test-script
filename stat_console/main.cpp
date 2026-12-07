@@ -680,11 +680,20 @@ void RuntimeLog(const char *message) {
     CloseHandle(file);
 }
 
-void OnD3DStatus(const char *message) {
-    InterlockedExchange(
-        &gRenderFromPresent,
-        std::strstr(message, "Present hook installed") ? 1 : 0);
-    RuntimeLog(message);
+void OnD3DStatus(const char *message, void *device) {
+    if (std::strstr(message, "EndScene selected"))
+        InterlockedExchange(&gRenderFromPresent, 0);
+    else if (std::strstr(message, "Present selected"))
+        InterlockedExchange(&gRenderFromPresent, 1);
+
+    if (device) {
+        char line[192] = {};
+        std::snprintf(line, sizeof(line), "%s device=0x%p",
+                      message, device);
+        RuntimeLog(line);
+    } else {
+        RuntimeLog(message);
+    }
 }
 
 void SetStatus(const char *message, bool error = false) {
@@ -2429,7 +2438,7 @@ NFSMW_PLUGIN_MAIN() {
     if (IsReadable(density, sizeof(float)) && std::isfinite(*density))
         gTrafficDensity = *density;
     nfsmw_d3d9_install_present(&OnEndScene, &OnReset, &OnD3DStatus);
-    RuntimeLog("D3D9 Present-first hook requested; EndScene is fallback");
+    RuntimeLog("D3D9 dual Present/EndScene monitor requested");
     return NFSMW_OK;
 }
 

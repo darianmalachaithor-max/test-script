@@ -77,20 +77,29 @@ does not log every frame. A healthy load reaches these events in order:
 ```text
 ASI plugin main entered in speed.exe
 D3D9 hook worker waiting for a live device
-D3D9 Present hook installed
+D3D9 dual Present/EndScene monitor attached
 D3D9 first render callback received device=0x...
 D3D loading indicator drawn before ImGui backend ready
 Win32 window subclass installed
 WndProc is authoritative F11 source hwnd=0x... thread=...
 ImGui Win32/DX9 initialized hwnd=0x... device=0x...
 WndProc: F11 overlay visible
+Overlay frame entering ImGui::NewFrame
 ImGui overlay frame valid=1 draw_lists=... vertices=... indices=...
-ImGui DX9 DrawData submitted in owned Present scene
+ImGui DX9 DrawData submitted in active EndScene
 ```
 
-`EndScene hook installed` is a valid fallback for a title/device path where the
-Present slot cannot be patched. While the D3D callback exists but ImGui is not
-ready, three cyan/orange bars appear at the top center of the game window.
+Both vtable slots remain attached and are monitored. EndScene becomes the
+renderer while recurring; Present activates only if EndScene has stopped for
+the fallback window. This prevents double rendering while guaranteeing a
+continuously invoked path. The first 20 `Present` and `EndScene` callback
+counts, then one heartbeat at least every 5 seconds while each callback keeps
+running, are logged to prove hook persistence. A
+`slot externally owned`, `device pointer changed`, or `slot repaired` line means
+the monitor detected another component/device lifecycle transition.
+
+While the D3D callback exists but ImGui is not ready, three cyan/orange bars
+appear at the top center of the game window.
 The subclassed game-window `WndProc` is the only authoritative F11 source.
 `GetAsyncKeyState` is used only until the WndProc has observed its first F11
 message. This prevents duplicate physical-key events from toggling the menu
