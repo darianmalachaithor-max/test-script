@@ -81,19 +81,20 @@ D3D9 Present hook installed
 D3D9 first render callback received device=0x...
 D3D loading indicator drawn before ImGui backend ready
 Win32 window subclass installed
-WH_KEYBOARD F11 hook installed hwnd=0x... thread=...
-WH_GETMESSAGE F11 hook installed as secondary path
+WndProc is authoritative F11 source hwnd=0x... thread=...
 ImGui Win32/DX9 initialized hwnd=0x... device=0x...
-GetMessage: F11 overlay visible
-GetMessage: F11 overlay hidden
+WndProc: F11 overlay visible
+ImGui overlay frame valid=1 draw_lists=... vertices=... indices=...
+ImGui DX9 DrawData submitted in owned Present scene
 ```
 
 `EndScene hook installed` is a valid fallback for a title/device path where the
 Present slot cannot be patched. While the D3D callback exists but ImGui is not
 ready, three cyan/orange bars appear at the top center of the game window.
-`WH_KEYBOARD`, `WndProc`, and `GetMessage` are alternative delivery paths for
-F11; the log records which one toggled. `GetAsyncKeyState` remains a fallback
-for games that bypass ordinary window messages.
+The subclassed game-window `WndProc` is the only authoritative F11 source.
+`GetAsyncKeyState` is used only until the WndProc has observed its first F11
+message. This prevents duplicate physical-key events from toggling the menu
+more than once.
 
 If the file is absent, the ASI loader did not load the module or the game
 executable did not pass the `speed.exe` target check. If it stops at `waiting
