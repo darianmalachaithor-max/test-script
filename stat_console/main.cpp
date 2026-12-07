@@ -615,7 +615,7 @@ float gTrafficDensity = 1.0f;
 bool gDisableTraffic = false;
 bool gDisableCops = false;
 
-bool gVisible = false;
+bool gVisible = true;
 bool gF11Down = false;
 bool gImGuiInitialized = false;
 bool gWindowHooked = false;
@@ -623,6 +623,54 @@ volatile LONG gShuttingDown = 0;
 HWND gWindow = nullptr;
 WNDPROC gOriginalWndProc = nullptr;
 IDirect3DDevice9 *gDevice = nullptr;
+bool gInitFailureLogged = false;
+bool gRenderCallbackLogged = false;
+
+std::string RuntimeLogPath() {
+    char modulePath[MAX_PATH] = {};
+    HMODULE module = nullptr;
+    if (!GetModuleHandleExA(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCSTR>(&RuntimeLogPath), &module) ||
+        !module)
+        return "NFSMWStatConsole.log";
+    const DWORD length =
+        GetModuleFileNameA(module, modulePath, sizeof(modulePath));
+    if (!length || length >= sizeof(modulePath))
+        return "NFSMWStatConsole.log";
+    std::string path(modulePath, length);
+    const size_t slash = path.find_last_of("\\/");
+    if (slash == std::string::npos)
+        return "NFSMWStatConsole.log";
+    return path.substr(0, slash + 1) + "NFSMWStatConsole.log";
+}
+
+void RuntimeLog(const char *message) {
+    const std::string path = RuntimeLogPath();
+    HANDLE file = CreateFileA(
+        path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        return;
+
+    char line[640] = {};
+    const int length = std::snprintf(
+        line, sizeof(line), "[%lu] %s\r\n", GetTickCount(), message);
+    if (length > 0) {
+        DWORD written = 0;
+        WriteFile(file, line,
+                  static_cast<DWORD>(
+                      std::min<size_t>(static_cast<size_t>(length),
+                                       sizeof(line) - 1)),
+                  &written, nullptr);
+    }
+    CloseHandle(file);
+}
+
+void OnD3DStatus(const char *message) {
+    RuntimeLog(message);
+}
 
 void SetStatus(const char *message, bool error = false) {
     gStatus.text = message ? message : "";
@@ -1504,8 +1552,14 @@ void ConfigureStyle() {
 
 bool InitializeOverlay(IDirect3DDevice9 *device) {
     D3DDEVICE_CREATION_PARAMETERS creation{};
-    if (FAILED(device->GetCreationParameters(&creation)) || !creation.hFocusWindow)
+    if (FAILED(device->GetCreationParameters(&creation)) ||
+        !creation.hFocusWindow) {
+        if (!gInitFailureLogged) {
+            RuntimeLog("ImGui init failed: no focus window from D3D9 device");
+            gInitFailureLogged = true;
+        }
         return false;
+    }
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -1517,6 +1571,10 @@ bool InitializeOverlay(IDirect3DDevice9 *device) {
 
     if (!ImGui_ImplWin32_Init(creation.hFocusWindow) ||
         !ImGui_ImplDX9_Init(device)) {
+        if (!gInitFailureLogged) {
+            RuntimeLog("ImGui backend initialization failed");
+            gInitFailureLogged = true;
+        }
         ImGui_ImplWin32_Shutdown();
         ImGui::DestroyContext();
         return false;
@@ -1528,6 +1586,7 @@ bool InitializeOverlay(IDirect3DDevice9 *device) {
         SetWindowLongPtrA(gWindow, GWLP_WNDPROC,
                           reinterpret_cast<LONG_PTR>(&OverlayWndProc)));
     if (!gOriginalWndProc) {
+        RuntimeLog("ImGui input hook failed: SetWindowLongPtr returned null");
         ImGui_ImplDX9_Shutdown();
         ImGui_ImplWin32_Shutdown();
         ImGui::DestroyContext();
@@ -1535,6 +1594,8 @@ bool InitializeOverlay(IDirect3DDevice9 *device) {
     }
     gWindowHooked = true;
     gImGuiInitialized = true;
+    gInitFailureLogged = false;
+    RuntimeLog("ImGui Win32/DX9 initialized");
     return true;
 }
 
@@ -1542,6 +1603,8 @@ void PollHotkey() {
     const bool down = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
     if (down && !gF11Down) {
         gVisible = !gVisible;
+        RuntimeLog(gVisible ? "F11: overlay visible"
+                            : "F11: overlay hidden");
         if (gVisible)
             SetStatus("Overlay open. Press F11 again to return to the game.");
     }
@@ -1964,6 +2027,25 @@ void OnEndScene(void *rawDevice) {
     IDirect3DDevice9 *device = static_cast<IDirect3DDevice9 *>(rawDevice);
     if (!device)
         return;
+    if (!gRenderCallbackLogged) {
+        RuntimeLog("D3D9 render callback received");
+        gRenderCallbackLogged = true;
+    }
+    if (gImGuiInitialized && device != gDevice) {
+        RuntimeLog("D3D9 device changed; deferring overlay reinitialization");
+        if (gWindowHooked && gWindow && gOriginalWndProc)
+            SetWindowLongPtrA(
+                gWindow, GWLP_WNDPROC,
+                reinterpret_cast<LONG_PTR>(gOriginalWndProc));
+        ImGui_ImplDX9_Shutdown();
+        ImGui_ImplWin32_Shutdown();
+        ImGui::DestroyContext();
+        gImGuiInitialized = false;
+        gWindowHooked = false;
+        gOriginalWndProc = nullptr;
+        gWindow = nullptr;
+        gDevice = nullptr;
+    }
     if (!gImGuiInitialized && !InitializeOverlay(device))
         return;
     if (device != gDevice)
@@ -1985,10 +2067,14 @@ void OnEndScene(void *rawDevice) {
 void OnReset(void *, int post) {
     if (!gImGuiInitialized)
         return;
-    if (!post)
+    if (!post) {
+        RuntimeLog("D3D9 reset: invalidating ImGui device objects");
         ImGui_ImplDX9_InvalidateDeviceObjects();
-    else
-        ImGui_ImplDX9_CreateDeviceObjects();
+    } else {
+        RuntimeLog(ImGui_ImplDX9_CreateDeviceObjects()
+                       ? "D3D9 reset: ImGui objects recreated"
+                       : "D3D9 reset: ImGui object recreation failed");
+    }
 }
 
 void ShutdownOverlay() {
@@ -2014,6 +2100,7 @@ void ShutdownOverlay() {
 } // namespace
 
 NFSMW_PLUGIN_MAIN() {
+    RuntimeLog("ASI plugin main entered in speed.exe");
     gF11Down = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
     gDisableTraffic =
         IsReadable(reinterpret_cast<void *>(NFSMW_GLOBAL_SkipFEDisableTraffic),
@@ -2027,7 +2114,8 @@ NFSMW_PLUGIN_MAIN() {
         reinterpret_cast<const float *>(NFSMW_GLOBAL_SkipFETrafficDensity);
     if (IsReadable(density, sizeof(float)) && std::isfinite(*density))
         gTrafficDensity = *density;
-    nfsmw_d3d9_install(&OnEndScene, &OnReset);
+    nfsmw_d3d9_install_present(&OnEndScene, &OnReset, &OnD3DStatus);
+    RuntimeLog("D3D9 Present-first hook requested; EndScene is fallback");
     return NFSMW_OK;
 }
 

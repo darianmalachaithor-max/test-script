@@ -58,8 +58,38 @@ to avoid partial writes caused by bad addresses.
 2. Copy `NFSMWStatConsole.asi` to the game's `scripts/` directory.
 3. Start the game and press **F11**.
 
-No external ImGui runtime files are required. Dear ImGui and its Win32/DirectX 9
-backends are vendored under `extern/imgui/`.
+Install **only `NFSMWStatConsole.asi`** for an ASI-loader setup. Do not also copy
+`NFSMWStatConsole.dll`; the `.asi` is the complete Win32 module with the static
+MSVC runtime and all ImGui code linked in. The DLL output is retained only for
+BepInEx/native-loader workflows. Dear ImGui and its Win32/DirectX 9 backends
+are vendored under `extern/imgui/`.
+
+The menu is visible on the first successful render-frame initialization.
+**F11** hides it and then edge-toggles it on/off. Mouse and keyboard input are
+captured only while the menu is visible.
+
+## Troubleshooting no-overlay loads
+
+The ASI writes a small, event-only `NFSMWStatConsole.log` beside the ASI. It
+does not log every frame. A healthy load reaches these events in order:
+
+```text
+ASI plugin main entered in speed.exe
+D3D9 hook worker waiting for a live device
+D3D9 Present hook installed
+D3D9 render callback received
+ImGui Win32/DX9 initialized
+F11: overlay hidden
+F11: overlay visible
+```
+
+`EndScene hook installed` is a valid fallback for a title/device path where the
+Present slot cannot be patched. If the file is absent, the ASI loader did not
+load the module or the game executable did not pass the `speed.exe` target
+check. If it stops at `waiting for a live device`, verify the installed game is
+the expected 32-bit retail NFSMW executable and ASI loader. If it reaches the
+render callback but reports an ImGui initialization failure, keep the log with
+the ASI when reporting the issue.
 
 ## Build
 
