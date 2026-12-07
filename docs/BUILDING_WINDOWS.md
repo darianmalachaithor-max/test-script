@@ -26,6 +26,11 @@ cl /LD /O2 /MT /EHsc /I sdk\include ^
 copy mymod.dll mymod.asi
 ```
 
+The `NFSMWStatConsole` target is not a single-file build: it compiles the
+vendored Dear ImGui core plus the Win32 and Direct3D 9 backends. Build it with
+the included vcxproj or CMake so `d3d9.lib`, `user32.lib`, `gdi32.lib`, and
+`dwmapi.lib` are linked.
+
 ## Option B — MinGW-w64 (i686)
 
 Install via [MSYS2](https://www.msys2.org/):
@@ -50,3 +55,5 @@ Then from the **MINGW32** shell, follow the exact commands in
 - Keep `/MT` (static CRT) so users don't need the VC++ redistributable.
 - MSVC name-decoration: the SDK already applies `extern "C"` to all
   loader exports; no `.def` file is required.
+- ImGui files are vendored in `extern\imgui`; the ASI requires no external
+  ImGui DLL or runtime installer.

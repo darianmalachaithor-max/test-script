@@ -19,21 +19,42 @@
   <PropertyGroup>
     <TargetName>NFSMWStatConsole</TargetName>
     <TargetExt>.asi</TargetExt>
-    <OutDir>$(SolutionDir)bin\$(Configuration)\</OutDir>
-    <IntDir>$(Configuration)\</IntDir>
+    <OutDir>$(ProjectDir)bin\$(Configuration)\</OutDir>
+    <IntDir>$(ProjectDir)obj\$(Configuration)\$(Platform)\</IntDir>
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>
-      <AdditionalIncludeDirectories>$(ProjectDir)..\..\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir)..\..\include;$(ProjectDir)..\..\extern\imgui;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <LanguageStandard>stdcpp17</LanguageStandard>
       <PreprocessorDefinitions>_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <RuntimeLibrary Condition="'$(Configuration)'=='Debug'">MultiThreadedDebug</RuntimeLibrary>
+      <RuntimeLibrary Condition="'$(Configuration)'=='Release'">MultiThreaded</RuntimeLibrary>
       <WarningLevel>Level3</WarningLevel>
     </ClCompile>
-    <Link><SubSystem>Windows</SubSystem></Link>
+    <Link>
+      <SubSystem>Windows</SubSystem>
+      <AdditionalDependencies>d3d9.lib;user32.lib;gdi32.lib;dwmapi.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="..\main.cpp" />
     <ClCompile Include="..\..\src\entry.c" />
+    <ClCompile Include="..\..\extern\imgui\imgui.cpp" />
+    <ClCompile Include="..\..\extern\imgui\imgui_draw.cpp" />
+    <ClCompile Include="..\..\extern\imgui\imgui_tables.cpp" />
+    <ClCompile Include="..\..\extern\imgui\imgui_widgets.cpp" />
+    <ClCompile Include="..\..\extern\imgui\backends\imgui_impl_dx9.cpp" />
+    <ClCompile Include="..\..\extern\imgui\backends\imgui_impl_win32.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="..\..\extern\imgui\imconfig.h" />
+    <ClInclude Include="..\..\extern\imgui\imgui.h" />
+    <ClInclude Include="..\..\extern\imgui\imgui_internal.h" />
+    <ClInclude Include="..\..\extern\imgui\imstb_rectpack.h" />
+    <ClInclude Include="..\..\extern\imgui\imstb_textedit.h" />
+    <ClInclude Include="..\..\extern\imgui\imstb_truetype.h" />
+    <ClInclude Include="..\..\extern\imgui\backends\imgui_impl_dx9.h" />
+    <ClInclude Include="..\..\extern\imgui\backends\imgui_impl_win32.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>
