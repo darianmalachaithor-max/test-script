@@ -70,6 +70,11 @@ static nfsmw_d3d9_reset_cb    nfsmw__rs_cb     = 0;
 static nfsmw__endscene_fn     nfsmw__es_orig   = 0;
 static nfsmw__reset_fn        nfsmw__rs_orig   = 0;
 static volatile LONG          nfsmw__d3d9_done = 0;
+static volatile LONG          nfsmw__d3d9_stop = 0;
+static volatile LONG          nfsmw__d3d9_es_hooked = 0;
+static volatile LONG          nfsmw__d3d9_rs_hooked = 0;
+static void                 **nfsmw__d3d9_vtbl = 0;
+static HANDLE                 nfsmw__d3d9_thread = 0;
 
 static long NFSMW_STDCALL nfsmw__endscene_detour(void *self) {
     if (nfsmw__es_cb) nfsmw__es_cb(self);
@@ -87,22 +92,27 @@ static DWORD WINAPI nfsmw__d3d9_worker(LPVOID lpv) {
     (void)lpv;
     void **dev = 0;
     for (;;) {
+        if (nfsmw__d3d9_stop) return 0;
         void *d = *(void**)NFSMW_D3D9_DEVICE_PTR;
         if (d) { dev = (void**)d; break; }
         Sleep(NFSMW_D3D9_WAIT_POLL_MS);
     }
+    if (nfsmw__d3d9_stop) return 0;
     void **vtbl = *(void***)dev;   /* IDirect3DDevice9 vtable */
+    nfsmw__d3d9_vtbl = vtbl;
 
     nfsmw__es_orig = (nfsmw__endscene_fn)vtbl[NFSMW_D3D9_VT_ENDSCENE];
-    nfsmw_vtable_hook((uintptr_t)vtbl, NFSMW_D3D9_VT_ENDSCENE,
-                      (void*)&nfsmw__endscene_detour,
-                      (void**)&nfsmw__es_orig);
+    if (nfsmw_vtable_hook((uintptr_t)vtbl, NFSMW_D3D9_VT_ENDSCENE,
+                          (void*)&nfsmw__endscene_detour,
+                          (void**)&nfsmw__es_orig))
+        InterlockedExchange(&nfsmw__d3d9_es_hooked, 1);
 
     if (nfsmw__rs_cb) {
         nfsmw__rs_orig = (nfsmw__reset_fn)vtbl[NFSMW_D3D9_VT_RESET];
-        nfsmw_vtable_hook((uintptr_t)vtbl, NFSMW_D3D9_VT_RESET,
-                          (void*)&nfsmw__reset_detour,
-                          (void**)&nfsmw__rs_orig);
+        if (nfsmw_vtable_hook((uintptr_t)vtbl, NFSMW_D3D9_VT_RESET,
+                              (void*)&nfsmw__reset_detour,
+                              (void**)&nfsmw__rs_orig))
+            InterlockedExchange(&nfsmw__d3d9_rs_hooked, 1);
     }
     InterlockedExchange(&nfsmw__d3d9_done, 1);
     OutputDebugStringA("[nfsmw_sdk] D3D9 EndScene hooked\n");
@@ -110,15 +120,53 @@ static DWORD WINAPI nfsmw__d3d9_worker(LPVOID lpv) {
 }
 
 /* Install the render-loop hooks. endscene runs every presented frame.
- * reset may be NULL if you hold no D3D resources. Idempotent. */
+ * reset may be NULL if you hold no D3D resources. Idempotent. A module
+ * with an unload path should call nfsmw_d3d9_uninstall before it is freed. */
 static inline void nfsmw_d3d9_install(nfsmw_d3d9_endscene_cb endscene,
                                       nfsmw_d3d9_reset_cb reset_cb) {
     static volatile LONG started = 0;
     nfsmw__es_cb = endscene;
     nfsmw__rs_cb = reset_cb;
     if (InterlockedCompareExchange(&started, 1, 0) != 0) return;
+    InterlockedExchange(&nfsmw__d3d9_stop, 0);
     HANDLE h = CreateThread(NULL, 0, nfsmw__d3d9_worker, NULL, 0, NULL);
-    if (h) CloseHandle(h);
+    if (h)
+        nfsmw__d3d9_thread = h;
+    else
+        InterlockedExchange(&started, 0);
+}
+
+/* Stop the worker and restore hook slots still owned by this module. */
+static inline void nfsmw_d3d9_uninstall(void) {
+    InterlockedExchange(&nfsmw__d3d9_stop, 1);
+    nfsmw__es_cb = 0;
+    nfsmw__rs_cb = 0;
+
+    if (nfsmw__d3d9_thread) {
+        WaitForSingleObject(nfsmw__d3d9_thread, INFINITE);
+        CloseHandle(nfsmw__d3d9_thread);
+        nfsmw__d3d9_thread = 0;
+    }
+
+    if (nfsmw__d3d9_vtbl) {
+        if (nfsmw__d3d9_es_hooked &&
+            nfsmw__d3d9_vtbl[NFSMW_D3D9_VT_ENDSCENE] ==
+                (void*)&nfsmw__endscene_detour)
+            nfsmw_vtable_hook((uintptr_t)nfsmw__d3d9_vtbl,
+                              NFSMW_D3D9_VT_ENDSCENE,
+                              (void*)nfsmw__es_orig, 0);
+        if (nfsmw__d3d9_rs_hooked &&
+            nfsmw__d3d9_vtbl[NFSMW_D3D9_VT_RESET] ==
+                (void*)&nfsmw__reset_detour)
+            nfsmw_vtable_hook((uintptr_t)nfsmw__d3d9_vtbl,
+                              NFSMW_D3D9_VT_RESET,
+                              (void*)nfsmw__rs_orig, 0);
+    }
+
+    InterlockedExchange(&nfsmw__d3d9_es_hooked, 0);
+    InterlockedExchange(&nfsmw__d3d9_rs_hooked, 0);
+    InterlockedExchange(&nfsmw__d3d9_done, 0);
+    nfsmw__d3d9_vtbl = 0;
 }
 
 #ifdef __cplusplus

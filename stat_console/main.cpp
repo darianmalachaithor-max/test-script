@@ -1,163 +1,266 @@
 /*
- * NFSMW Stat Console — ASI plugin for Need for Speed: Most Wanted (2005).
+ * NFSMW Stat Console — ImGui ASI overlay for Need for Speed: Most Wanted.
  *
- * Opens a console window at game launch. Type "help" for commands.
- *
- *   scan            find the player's vehicle and list its stats
- *   mass            (then a number, e.g. -100)  change a stat
- *   accel | grip | turn | gear   same flow for the other stats
- *   car <name>      choose the vehicle collection manually (e.g. bmwm3gtre46)
- *   police          scan the police vehicles
- *   copmass | cophealth          change police mass / health
- *
- * A stat can also be changed in one line: "mass -100".
- *
- * All values live in the engine's attribute database (vault). Edits are made
- * through Collection::GetData, so they apply to vehicles spawned after the
- * edit (restart the race/pursuit to see them on already-spawned cars).
+ * Press F11 to show or hide the overlay. Attribute edits intentionally use
+ * Collection::GetData and therefore affect vehicles spawned after a change.
  */
 
-#include <nfsmw_sdk/nfsmw_sdk.h>
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <d3d9.h>
 
+#include <nfsmw_sdk/nfsmw_sdk.h>
+#include <nfsmw_sdk/d3d9_hooks.h>
+
+#include <imgui.h>
+#include <backends/imgui_impl_dx9.h>
+#include <backends/imgui_impl_win32.h>
+
+#include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <string>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
-NFSMW_PLUGIN_DECLARE("NFSMW Stat Console", "1.0.0", "darianmalachaithor-max")
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(
+    HWND window, UINT message, WPARAM wParam, LPARAM lParam);
+
+NFSMW_PLUGIN_DECLARE("NFSMW Stat Console", "2.0.0", "darianmalachaithor-max")
 
 namespace {
 
-/* ---- Attribute helpers ---- */
+constexpr int kTorqueCurvePoints = 9;
+constexpr float kEpsilon = 0.0001f;
 
-constexpr int kTorqueCurvePoints = 9; /* engine.TORQUE[9] */
+struct AxlePair {
+    float front;
+    float rear;
+};
 
-struct AxlePair { float front, rear; };
-struct RefSpec  { uint32_t classKey, collKey; void *ptr; };
-
-bool Readable(const void *p, size_t n) { return p && !IsBadReadPtr(p, n); }
-bool Writable(void *p, size_t n)       { return p && !IsBadWritePtr(p, n); }
-
-uint32_t Key(const char *s) { return nfsmw::bchunk_local(s); }
-
-nfsmw_Collection *Find(const char *cls, const char *name) {
-    return nfsmw_find_collection(cls, name);
-}
-
-/* pvehicle -> engine/tires/transmission/damagespecs live behind RefSpec attributes. */
-nfsmw_Collection *Linked(nfsmw_Collection *vehicle, const char *attr) {
-    const RefSpec *r = static_cast<const RefSpec *>(
-        nfsmw_collection_get_data(vehicle, Key(attr), 0));
-    if (!Readable(r, sizeof(RefSpec)) || !r->classKey || !r->collKey) return nullptr;
-    using FindFn = nfsmw_Collection *(NFSMW_CDECL *)(uint32_t, uint32_t);
-    return reinterpret_cast<FindFn>(NFSMW_FN_FindCollection)(r->classKey, r->collKey);
-}
-
-float *FloatAttr(nfsmw_Collection *c, const char *attr, int index = 0) {
-    if (!c) return nullptr;
-    float *p = static_cast<float *>(nfsmw_collection_get_data(c, Key(attr), index));
-    return Writable(p, sizeof(float)) ? p : nullptr;
-}
-
-AxlePair *AxleAttr(nfsmw_Collection *c, const char *attr) {
-    if (!c) return nullptr;
-    AxlePair *p = static_cast<AxlePair *>(nfsmw_collection_get_data(c, Key(attr), 0));
-    return Writable(p, sizeof(AxlePair)) ? p : nullptr;
-}
-
-/* ---- Stats ---- */
+struct RefSpec {
+    uint32_t classKey;
+    uint32_t collKey;
+    void *ptr;
+};
 
 struct Vehicle {
     std::string name;
     nfsmw_Collection *pvehicle = nullptr;
-    nfsmw_Collection *engine = nullptr, *tires = nullptr,
-                     *transmission = nullptr, *damage = nullptr;
+    nfsmw_Collection *engine = nullptr;
+    nfsmw_Collection *tires = nullptr;
+    nfsmw_Collection *transmission = nullptr;
+    nfsmw_Collection *damage = nullptr;
 };
 
-bool LoadVehicle(const std::string &name, Vehicle &v) {
-    v = Vehicle();
-    v.name = name;
-    v.pvehicle = Find("pvehicle", name.c_str());
-    if (!v.pvehicle) return false;
-    v.engine       = Linked(v.pvehicle, "engine");
-    v.tires        = Linked(v.pvehicle, "tires");
-    v.transmission = Linked(v.pvehicle, "transmission");
-    v.damage       = Linked(v.pvehicle, "damagespecs");
+bool IsReadable(const void *pointer, size_t bytes) {
+    return pointer && !IsBadReadPtr(pointer, bytes);
+}
+
+bool IsWritable(void *pointer, size_t bytes) {
+    return pointer && !IsBadWritePtr(pointer, bytes);
+}
+
+uint32_t Key(const char *value) {
+    return nfsmw::bchunk_local(value);
+}
+
+nfsmw_Collection *Find(const char *category, const char *name) {
+    return nfsmw_find_collection(category, name);
+}
+
+void *Attribute(nfsmw_Collection *collection, const char *name, int index = 0) {
+    return collection
+        ? nfsmw_collection_get_data(collection, Key(name), index)
+        : nullptr;
+}
+
+nfsmw_Collection *Linked(nfsmw_Collection *vehicle, const char *attribute) {
+    const RefSpec *reference = static_cast<const RefSpec *>(
+        Attribute(vehicle, attribute));
+    if (!IsReadable(reference, sizeof(RefSpec)) ||
+        !reference->classKey || !reference->collKey)
+        return nullptr;
+
+    using FindFn = nfsmw_Collection *(NFSMW_CDECL *)(uint32_t, uint32_t);
+    return reinterpret_cast<FindFn>(NFSMW_FN_FindCollection)(
+        reference->classKey, reference->collKey);
+}
+
+float *WritableFloat(nfsmw_Collection *collection, const char *attribute,
+                     int index = 0) {
+    float *value = static_cast<float *>(Attribute(collection, attribute, index));
+    return IsWritable(value, sizeof(float)) ? value : nullptr;
+}
+
+bool LoadVehicle(const std::string &name, Vehicle &vehicle) {
+    Vehicle loaded;
+    loaded.name = name;
+    loaded.pvehicle = Find("pvehicle", name.c_str());
+    if (!loaded.pvehicle)
+        return false;
+
+    loaded.engine = Linked(loaded.pvehicle, "engine");
+    loaded.tires = Linked(loaded.pvehicle, "tires");
+    loaded.transmission = Linked(loaded.pvehicle, "transmission");
+    loaded.damage = Linked(loaded.pvehicle, "damagespecs");
+    vehicle = loaded;
     return true;
 }
 
-/* Acceleration is shown as peak engine torque; changes scale the whole curve. */
-bool GetAccel(Vehicle &v, float &out) {
-    float peak = 0.0f; bool any = false;
-    for (int i = 0; i < kTorqueCurvePoints; ++i) {
-        if (float *t = FloatAttr(v.engine, "TORQUE", i)) { peak = std::fmax(peak, *t); any = true; }
+bool GetAcceleration(Vehicle &vehicle, float &out) {
+    float peak = 0.0f;
+    bool found = false;
+    for (int index = 0; index < kTorqueCurvePoints; ++index) {
+        float *value = static_cast<float *>(Attribute(vehicle.engine, "TORQUE", index));
+        if (!IsReadable(value, sizeof(float)) || !std::isfinite(*value))
+            continue;
+        peak = std::fmax(peak, *value);
+        found = true;
     }
     out = peak;
-    return any && peak > 0.0f;
+    return found && peak > kEpsilon;
 }
-bool SetAccel(Vehicle &v, float value) {
-    float peak;
-    if (!GetAccel(v, peak)) return false;
-    float scale = value / peak;
-    for (int i = 0; i < kTorqueCurvePoints; ++i)
-        if (float *t = FloatAttr(v.engine, "TORQUE", i)) *t *= scale;
+
+bool SetAcceleration(Vehicle &vehicle, float target) {
+    if (!std::isfinite(target) || target <= kEpsilon)
+        return false;
+
+    float peak = 0.0f;
+    if (!GetAcceleration(vehicle, peak))
+        return false;
+
+    const float scale = target / peak;
+    std::vector<float *> points;
+    std::vector<float> changedValues;
+    points.reserve(kTorqueCurvePoints);
+    changedValues.reserve(kTorqueCurvePoints);
+    for (int index = 0; index < kTorqueCurvePoints; ++index) {
+        float *value = static_cast<float *>(Attribute(vehicle.engine, "TORQUE", index));
+        if (!value)
+            continue;
+        if (!IsReadable(value, sizeof(float)) ||
+            !IsWritable(value, sizeof(float)) ||
+            !std::isfinite(*value))
+            return false;
+        const float changed = *value * scale;
+        if (!std::isfinite(changed))
+            return false;
+        points.push_back(value);
+        changedValues.push_back(changed);
+    }
+    if (points.empty())
+        return false;
+
+    for (size_t index = 0; index < points.size(); ++index)
+        *points[index] = changedValues[index];
     return true;
 }
 
-/* Grip is shown as the average of static grip (front+rear); changes shift all
- * static and dynamic grip values by the same amount. */
-bool GetGrip(Vehicle &v, float &out) {
-    AxlePair *s = AxleAttr(v.tires, "STATIC_GRIP");
-    if (!s) return false;
-    out = (s->front + s->rear) * 0.5f;
-    return true;
-}
-bool SetGrip(Vehicle &v, float value) {
-    float cur;
-    if (!GetGrip(v, cur)) return false;
-    float d = value - cur;
-    for (const char *attr : {"STATIC_GRIP", "DYNAMIC_GRIP"})
-        if (AxlePair *a = AxleAttr(v.tires, attr)) { a->front += d; a->rear += d; }
+bool GetGrip(Vehicle &vehicle, float &out) {
+    AxlePair *grip = static_cast<AxlePair *>(
+        Attribute(vehicle.tires, "STATIC_GRIP"));
+    if (!IsReadable(grip, sizeof(AxlePair)) ||
+        !std::isfinite(grip->front) || !std::isfinite(grip->rear))
+        return false;
+    out = (grip->front + grip->rear) * 0.5f;
     return true;
 }
 
-bool GetScalar(nfsmw_Collection *c, const char *attr, float &out) {
-    float *p = FloatAttr(c, attr);
-    if (!p) return false;
-    out = *p;
+bool SetGrip(Vehicle &vehicle, float target) {
+    if (!std::isfinite(target))
+        return false;
+
+    float current = 0.0f;
+    if (!GetGrip(vehicle, current))
+        return false;
+
+    AxlePair *staticGrip = static_cast<AxlePair *>(
+        Attribute(vehicle.tires, "STATIC_GRIP"));
+    AxlePair *dynamicGrip = static_cast<AxlePair *>(
+        Attribute(vehicle.tires, "DYNAMIC_GRIP"));
+    if (!IsWritable(staticGrip, sizeof(AxlePair)) ||
+        !std::isfinite(staticGrip->front) || !std::isfinite(staticGrip->rear))
+        return false;
+    if (dynamicGrip &&
+        (!IsWritable(dynamicGrip, sizeof(AxlePair)) ||
+         !std::isfinite(dynamicGrip->front) ||
+         !std::isfinite(dynamicGrip->rear)))
+        return false;
+
+    const float delta = target - current;
+    const float staticFront = staticGrip->front + delta;
+    const float staticRear = staticGrip->rear + delta;
+    const float dynamicFront = dynamicGrip
+        ? dynamicGrip->front + delta : 0.0f;
+    const float dynamicRear = dynamicGrip
+        ? dynamicGrip->rear + delta : 0.0f;
+    if (!std::isfinite(staticFront) || !std::isfinite(staticRear) ||
+        (dynamicGrip &&
+         (!std::isfinite(dynamicFront) || !std::isfinite(dynamicRear))))
+        return false;
+
+    staticGrip->front = staticFront;
+    staticGrip->rear = staticRear;
+    if (dynamicGrip) {
+        dynamicGrip->front = dynamicFront;
+        dynamicGrip->rear = dynamicRear;
+    }
     return true;
 }
-bool SetScalar(nfsmw_Collection *c, const char *attr, float value) {
-    float *p = FloatAttr(c, attr);
-    if (!p) return false;
-    *p = value;
+
+bool GetScalar(nfsmw_Collection *collection, const char *attribute, float &out) {
+    float *value = static_cast<float *>(Attribute(collection, attribute));
+    if (!IsReadable(value, sizeof(float)) || !std::isfinite(*value))
+        return false;
+    out = *value;
+    return true;
+}
+
+bool SetScalar(nfsmw_Collection *collection, const char *attribute, float value) {
+    if (!std::isfinite(value))
+        return false;
+    float *pointer = WritableFloat(collection, attribute);
+    if (!pointer)
+        return false;
+    *pointer = value;
     return true;
 }
 
 struct Stat {
-    const char *command;
+    const char *id;
     const char *label;
     bool (*get)(Vehicle &, float &);
     bool (*set)(Vehicle &, float);
 };
 
 const Stat kStats[] = {
-    {"mass",  "Mass",
-        [](Vehicle &v, float &o) { return GetScalar(v.pvehicle, "MASS", o); },
-        [](Vehicle &v, float x)  { return SetScalar(v.pvehicle, "MASS", x); }},
-    {"accel", "Acceleration (peak torque)", GetAccel, SetAccel},
-    {"grip",  "Grip", GetGrip, SetGrip},
-    {"turn",  "Turn radius (steering)",
-        [](Vehicle &v, float &o) { return GetScalar(v.tires, "STEERING", o); },
-        [](Vehicle &v, float x)  { return SetScalar(v.tires, "STEERING", x); }},
-    {"gear",  "Final gear ratio",
-        [](Vehicle &v, float &o) { return GetScalar(v.transmission, "FINAL_GEAR", o); },
-        [](Vehicle &v, float x)  { return SetScalar(v.transmission, "FINAL_GEAR", x); }},
+    {"mass", "Mass", [](Vehicle &vehicle, float &out) {
+         return GetScalar(vehicle.pvehicle, "MASS", out);
+     }, [](Vehicle &vehicle, float value) {
+         return SetScalar(vehicle.pvehicle, "MASS", value);
+     }},
+    {"acceleration", "Peak torque / acceleration",
+     GetAcceleration, SetAcceleration},
+    {"grip", "Average static grip", GetGrip, SetGrip},
+    {"steering", "Steering / turn", [](Vehicle &vehicle, float &out) {
+         return GetScalar(vehicle.tires, "STEERING", out);
+     }, [](Vehicle &vehicle, float value) {
+         return SetScalar(vehicle.tires, "STEERING", value);
+     }},
+    {"final_gear", "Final gear ratio", [](Vehicle &vehicle, float &out) {
+         return GetScalar(vehicle.transmission, "FINAL_GEAR", out);
+     }, [](Vehicle &vehicle, float value) {
+         return SetScalar(vehicle.transmission, "FINAL_GEAR", value);
+     }},
 };
 
-/* ---- Police ---- */
+constexpr size_t kStatCount = sizeof(kStats) / sizeof(kStats[0]);
 
 const char *const kCopVehicles[] = {
     "copmidsize", "copsport", "copsporthench", "copsuv", "copsuvl",
@@ -165,173 +268,624 @@ const char *const kCopVehicles[] = {
     "copgtoghost", "cop1", "copheli",
 };
 
-std::vector<Vehicle> g_cops;
+struct StatEdit {
+    float value = 0.0f;
+    float delta = 0.0f;
+    bool available = false;
+};
 
-/* ---- Console I/O ---- */
+struct StatusMessage {
+    std::string text = "Press F11 to toggle the overlay.";
+    bool error = false;
+};
 
-Vehicle g_player;
-bool g_havePlayer = false;
-std::string g_carOverride;
+Vehicle gPlayer;
+std::vector<Vehicle> gCops;
+StatEdit gPlayerEdits[kStatCount];
+char gVehicleName[128] = {};
+StatusMessage gStatus;
+float gCopMassDelta = 0.0f;
+float gCopHealthDelta = 0.0f;
+float gTrafficDensity = 1.0f;
+bool gDisableTraffic = false;
+bool gDisableCops = false;
 
-std::string ReadLine(const char *prompt) {
-    std::printf("%s", prompt);
-    std::fflush(stdout);
-    char buf[256];
-    if (!std::fgets(buf, sizeof buf, stdin)) return "\x04"; /* EOF */
-    std::string s(buf);
-    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
-    size_t b = s.find_first_not_of(' ');
-    return b == std::string::npos ? "" : s.substr(b);
+bool gVisible = false;
+bool gF11Down = false;
+bool gImGuiInitialized = false;
+bool gWindowHooked = false;
+volatile LONG gShuttingDown = 0;
+HWND gWindow = nullptr;
+WNDPROC gOriginalWndProc = nullptr;
+IDirect3DDevice9 *gDevice = nullptr;
+
+void SetStatus(const char *message, bool error = false) {
+    gStatus.text = message ? message : "";
+    gStatus.error = error;
 }
 
-std::string Lower(std::string s) {
-    for (char &c : s) c = (char)std::tolower((unsigned char)c);
-    return s;
+void SetStatus(std::string message, bool error = false) {
+    gStatus.text = std::move(message);
+    gStatus.error = error;
 }
 
-bool ParseNumber(const std::string &s, float &out) {
-    char *end = nullptr;
-    double v = std::strtod(s.c_str(), &end);
-    if (end == s.c_str() || *end != '\0' || !std::isfinite(v)) return false;
-    out = (float)v;
+std::string VehicleNameFromGame() {
+    const char *name = *NFSMW_PTR_AT(
+        NFSMW_GLOBAL_SkipFEPlayerCar, const char *);
+    if (IsReadable(name, 1) && *name)
+        return name;
+    return {};
+}
+
+bool ScanPlayer(const char *overrideName) {
+    std::string name = overrideName ? overrideName : "";
+    if (name.empty())
+        name = VehicleNameFromGame();
+    std::transform(name.begin(), name.end(), name.begin(),
+                   [](unsigned char character) {
+                       return static_cast<char>(std::tolower(character));
+                   });
+    if (name.empty()) {
+        SetStatus("No player vehicle is known. Enter a collection name and scan.",
+                  true);
+        return false;
+    }
+
+    Vehicle candidate;
+    if (!LoadVehicle(name, candidate)) {
+        SetStatus("Vehicle '" + name +
+                  "' was not found. The vault may not be loaded yet.", true);
+        return false;
+    }
+
+    gPlayer = candidate;
+    std::snprintf(gVehicleName, sizeof(gVehicleName), "%s", name.c_str());
+    int available = 0;
+    for (size_t index = 0; index < kStatCount; ++index) {
+        gPlayerEdits[index].available =
+            kStats[index].get(gPlayer, gPlayerEdits[index].value);
+        gPlayerEdits[index].delta = 0.0f;
+        available += gPlayerEdits[index].available ? 1 : 0;
+    }
+
+    char message[192];
+    std::snprintf(message, sizeof(message),
+                  "Loaded %s (%d of %d stats available).",
+                  name.c_str(), available, static_cast<int>(kStatCount));
+    SetStatus(message);
     return true;
 }
 
-void PrintStats(Vehicle &v) {
-    for (const Stat &s : kStats) {
-        float val;
-        if (s.get(v, val)) std::printf("  %-6s %s: %.3f\n", s.command, s.label, val);
-        else               std::printf("  %-6s %s: not found\n", s.command, s.label);
-    }
-}
-
-void Scan() {
-    std::string name = g_carOverride;
-    if (name.empty()) {
-        const char *skip = *NFSMW_PTR_AT(NFSMW_GLOBAL_SkipFEPlayerCar, const char *);
-        if (Readable(skip, 1) && *skip) name = skip;
-    }
-    if (name.empty()) {
-        std::printf("Scan: no vehicle name known. Use: car <name>  (e.g. car bmwm3gtre46)\n");
+void ApplyPlayerStat(size_t index, bool asDelta) {
+    if (index >= kStatCount || !gPlayer.pvehicle) {
+        SetStatus("Scan a player vehicle first.", true);
         return;
     }
-    if (!LoadVehicle(name, g_player)) {
-        g_havePlayer = false;
-        std::printf("Scan: vehicle '%s' not found (vault not loaded yet?)\n", name.c_str());
+    if (!gPlayerEdits[index].available) {
+        SetStatus("That stat is unavailable on the loaded vehicle.", true);
         return;
     }
-    g_havePlayer = true;
-    std::printf("Scan: vehicle found (%s)\n", name.c_str());
-    PrintStats(g_player);
-}
 
-void ApplyChange(const Stat &stat, const std::string &deltaText) {
-    if (!g_havePlayer) { std::printf("Run 'scan' first.\n"); return; }
-    float delta;
-    if (!ParseNumber(deltaText, delta)) { std::printf("'%s' is not a number.\n", deltaText.c_str()); return; }
-    float before;
-    if (!stat.get(g_player, before)) { std::printf("%s not available on this vehicle.\n", stat.label); return; }
-    if (!stat.set(g_player, before + delta)) { std::printf("Failed to write %s.\n", stat.label); return; }
-    float after = before;
-    stat.get(g_player, after);
-    std::printf("Updated %s: %.3f - %.3f\n", stat.command, before, after);
+    float current = 0.0f;
+    if (!kStats[index].get(gPlayer, current)) {
+        SetStatus("The stat could no longer be read safely.", true);
+        return;
+    }
+
+    const float requested = asDelta
+        ? current + gPlayerEdits[index].delta
+        : gPlayerEdits[index].value;
+    if (!std::isfinite(requested)) {
+        SetStatus("Enter a finite numeric value.", true);
+        return;
+    }
+    if (!kStats[index].set(gPlayer, requested)) {
+        SetStatus("The stat could not be written safely.", true);
+        return;
+    }
+
+    float applied = requested;
+    if (!kStats[index].get(gPlayer, applied))
+        applied = requested;
+    gPlayerEdits[index].value = applied;
+    gPlayerEdits[index].available = true;
+
+    char message[160];
+    std::snprintf(message, sizeof(message), "%s updated to %.4f.",
+                  kStats[index].label, applied);
+    SetStatus(message);
 }
 
 void ScanPolice() {
-    g_cops.clear();
+    std::vector<Vehicle> found;
     for (const char *name : kCopVehicles) {
-        Vehicle v;
-        if (LoadVehicle(name, v)) g_cops.push_back(v);
+        Vehicle cop;
+        if (LoadVehicle(name, cop))
+            found.push_back(cop);
     }
-    if (g_cops.empty()) { std::printf("Police scan: no police vehicles found.\n"); return; }
-    std::printf("Police scan: %zu vehicles found\n", g_cops.size());
-    for (Vehicle &c : g_cops) {
-        float m = 0, h = 0;
-        bool hm = GetScalar(c.pvehicle, "MASS", m);
-        bool hh = GetScalar(c.damage, "HIT_POINTS", h);
-        std::printf("  %-14s Mass: ", c.name.c_str());
-        hm ? std::printf("%.1f", m) : std::printf("n/a");
-        std::printf("   Health: ");
-        hh ? std::printf("%.1f\n", h) : std::printf("n/a\n");
+    if (found.empty()) {
+        gCops.clear();
+        SetStatus("No known police collections were found. Try again after "
+                  "the vault has loaded.", true);
+        return;
     }
+
+    gCops.swap(found);
+    char message[128];
+    std::snprintf(message, sizeof(message),
+                  "Loaded %zu police vehicle collections.",
+                  gCops.size());
+    SetStatus(message);
 }
 
-void ApplyPoliceChange(bool health, const std::string &deltaText) {
-    if (g_cops.empty()) { std::printf("Run 'police' first.\n"); return; }
-    float delta;
-    if (!ParseNumber(deltaText, delta)) { std::printf("'%s' is not a number.\n", deltaText.c_str()); return; }
-    std::vector<float *> done; /* damagespecs can be shared between cars */
-    for (Vehicle &c : g_cops) {
-        float *p = health ? FloatAttr(c.damage, "HIT_POINTS") : FloatAttr(c.pvehicle, "MASS");
-        if (!p) continue;
-        bool seen = false;
-        for (float *d : done) seen |= (d == p);
-        if (seen) continue;
-        done.push_back(p);
-        float before = *p;
-        *p = before + delta;
-        std::printf("Updated %s %s: %.1f - %.1f\n", c.name.c_str(),
-                    health ? "health" : "mass", before, *p);
+void ApplyPoliceDelta(bool health, float delta) {
+    if (!std::isfinite(delta)) {
+        SetStatus("Enter a finite numeric delta.", true);
+        return;
     }
+    if (gCops.empty()) {
+        SetStatus("Scan police collections first.", true);
+        return;
+    }
+
+    std::vector<float *> pointers;
+    std::unordered_set<float *> uniquePointers;
+    for (Vehicle &cop : gCops) {
+        float *value = static_cast<float *>(Attribute(
+            health ? cop.damage : cop.pvehicle,
+            health ? "HIT_POINTS" : "MASS"));
+        if (!value)
+            continue;
+        if (!IsReadable(value, sizeof(float)) ||
+            !IsWritable(value, sizeof(float)) ||
+            !std::isfinite(*value)) {
+            SetStatus("A police attribute could not be written safely.", true);
+            return;
+        }
+        if (uniquePointers.insert(value).second)
+            pointers.push_back(value);
+    }
+    if (pointers.empty()) {
+        SetStatus("No editable police attributes were found.", true);
+        return;
+    }
+    for (float *value : pointers) {
+        const float changed = *value + delta;
+        if (!std::isfinite(changed)) {
+            SetStatus("The requested change is outside the finite range.", true);
+            return;
+        }
+    }
+    for (float *value : pointers)
+        *value += delta;
+
+    char message[160];
+    std::snprintf(message, sizeof(message),
+                  "Updated %s on %zu unique police collections.",
+                  health ? "health" : "mass", pointers.size());
+    SetStatus(message);
 }
 
-void Help() {
-    std::printf(
-        "Commands:\n"
-        "  scan                  find the player vehicle and list stats\n"
-        "  car <name>            set vehicle name manually, then 'scan'\n"
-        "  mass|accel|grip|turn|gear [amount]   change a stat (prompts if no amount)\n"
-        "  police                scan police vehicles\n"
-        "  copmass|cophealth [amount]           change police mass / health\n"
-        "  help, exit            (exit just stops reading input; game keeps running)\n");
+bool ApplyWorldSettings() {
+    bool *disableTraffic =
+        reinterpret_cast<bool *>(NFSMW_GLOBAL_SkipFEDisableTraffic);
+    bool *disableCops =
+        reinterpret_cast<bool *>(NFSMW_GLOBAL_SkipFEDisableCops);
+    float *density =
+        reinterpret_cast<float *>(NFSMW_GLOBAL_SkipFETrafficDensity);
+    if (!IsWritable(disableTraffic, sizeof(bool)) ||
+        !IsWritable(disableCops, sizeof(bool)) ||
+        !IsWritable(density, sizeof(float)) ||
+        !std::isfinite(gTrafficDensity)) {
+        SetStatus("The world settings are not writable or density is invalid.",
+                  true);
+        return false;
+    }
+
+    *disableTraffic = gDisableTraffic;
+    *disableCops = gDisableCops;
+    *density = gTrafficDensity;
+    SetStatus("AI traffic/cop globals updated. Spawned traffic is unchanged "
+              "until the next event or reload.");
+    return true;
 }
 
-void OpenConsole() {
-    AllocConsole();
-    SetConsoleTitleA("NFSMW Stat Console");
-    FILE *f;
-    freopen_s(&f, "CONOUT$", "w", stdout);
-    freopen_s(&f, "CONOUT$", "w", stderr);
-    freopen_s(&f, "CONIN$", "r", stdin);
+void ReadWorldSettings() {
+    const bool *disableTraffic =
+        reinterpret_cast<const bool *>(NFSMW_GLOBAL_SkipFEDisableTraffic);
+    const bool *disableCops =
+        reinterpret_cast<const bool *>(NFSMW_GLOBAL_SkipFEDisableCops);
+    const float *density =
+        reinterpret_cast<const float *>(NFSMW_GLOBAL_SkipFETrafficDensity);
+    if (!IsReadable(disableTraffic, sizeof(bool)) ||
+        !IsReadable(disableCops, sizeof(bool)) ||
+        !IsReadable(density, sizeof(float)) ||
+        !std::isfinite(*density)) {
+        SetStatus("The world settings could not be read safely.", true);
+        return;
+    }
+    gDisableTraffic = *disableTraffic;
+    gDisableCops = *disableCops;
+    gTrafficDensity = *density;
+    SetStatus("Current world settings loaded.");
+}
+
+void SetAIControl(bool forced) {
+    using AIControlFn = void (NFSMW_CDECL *)(bool);
+    const uintptr_t address = forced
+        ? NFSMW_GEN_F_ForceAIControl
+        : NFSMW_GEN_F_ClearAIControl;
+    if (!IsReadable(reinterpret_cast<const void *>(address), 1)) {
+        SetStatus("The AI control function is not available.", true);
+        return;
+    }
+    reinterpret_cast<AIControlFn>(address)(forced);
+    SetStatus(forced
+                  ? "Forced AI control requested."
+                  : "AI control released.");
+}
+
+bool IsMouseOrKeyboardMessage(UINT message) {
+    return (message >= WM_MOUSEFIRST && message <= WM_MOUSELAST) ||
+           (message >= WM_KEYFIRST && message <= WM_KEYLAST) ||
+           message == WM_CHAR || message == WM_IME_CHAR;
+}
+
+LRESULT CALLBACK OverlayWndProc(HWND window, UINT message,
+                                WPARAM wParam, LPARAM lParam) {
+    if (!gShuttingDown &&
+        ImGui_ImplWin32_WndProcHandler(window, message, wParam, lParam))
+        return 1;
+    if (!gShuttingDown && gVisible && IsMouseOrKeyboardMessage(message))
+        return 1;
+    return CallWindowProcA(gOriginalWndProc, window, message, wParam, lParam);
+}
+
+void ConfigureStyle() {
+    ImGui::StyleColorsDark();
+    ImGuiStyle &style = ImGui::GetStyle();
+    style.WindowRounding = 6.0f;
+    style.FrameRounding = 3.0f;
+    style.GrabRounding = 3.0f;
+    style.WindowBorderSize = 1.0f;
+    style.FrameBorderSize = 0.0f;
+    style.ItemSpacing = ImVec2(8.0f, 6.0f);
+
+    ImVec4 *colors = style.Colors;
+    colors[ImGuiCol_WindowBg] = ImVec4(0.055f, 0.060f, 0.070f, 0.98f);
+    colors[ImGuiCol_Header] = ImVec4(0.72f, 0.30f, 0.07f, 0.70f);
+    colors[ImGuiCol_HeaderHovered] = ImVec4(0.88f, 0.38f, 0.10f, 0.80f);
+    colors[ImGuiCol_HeaderActive] = ImVec4(0.95f, 0.45f, 0.14f, 0.90f);
+    colors[ImGuiCol_Tab] = ImVec4(0.16f, 0.17f, 0.19f, 1.0f);
+    colors[ImGuiCol_TabHovered] = ImVec4(0.72f, 0.30f, 0.07f, 0.80f);
+    colors[ImGuiCol_TabSelected] = ImVec4(0.24f, 0.24f, 0.27f, 1.0f);
+    colors[ImGuiCol_Button] = ImVec4(0.18f, 0.20f, 0.23f, 1.0f);
+    colors[ImGuiCol_ButtonHovered] = ImVec4(0.78f, 0.33f, 0.08f, 1.0f);
+    colors[ImGuiCol_ButtonActive] = ImVec4(0.92f, 0.40f, 0.11f, 1.0f);
+    colors[ImGuiCol_CheckMark] = ImVec4(1.0f, 0.48f, 0.16f, 1.0f);
+    colors[ImGuiCol_FrameBg] = ImVec4(0.10f, 0.11f, 0.13f, 1.0f);
+}
+
+bool InitializeOverlay(IDirect3DDevice9 *device) {
+    D3DDEVICE_CREATION_PARAMETERS creation{};
+    if (FAILED(device->GetCreationParameters(&creation)) || !creation.hFocusWindow)
+        return false;
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO &io = ImGui::GetIO();
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    io.IniFilename = nullptr;
+    io.LogFilename = nullptr;
+    ConfigureStyle();
+
+    if (!ImGui_ImplWin32_Init(creation.hFocusWindow) ||
+        !ImGui_ImplDX9_Init(device)) {
+        ImGui_ImplWin32_Shutdown();
+        ImGui::DestroyContext();
+        return false;
+    }
+
+    gDevice = device;
+    gWindow = creation.hFocusWindow;
+    gOriginalWndProc = reinterpret_cast<WNDPROC>(
+        SetWindowLongPtrA(gWindow, GWLP_WNDPROC,
+                          reinterpret_cast<LONG_PTR>(&OverlayWndProc)));
+    if (!gOriginalWndProc) {
+        ImGui_ImplDX9_Shutdown();
+        ImGui_ImplWin32_Shutdown();
+        ImGui::DestroyContext();
+        return false;
+    }
+    gWindowHooked = true;
+    gImGuiInitialized = true;
+    return true;
+}
+
+void PollHotkey() {
+    const bool down = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
+    if (down && !gF11Down) {
+        gVisible = !gVisible;
+        if (gVisible)
+            SetStatus("Overlay open. Press F11 again to return to the game.");
+    }
+    gF11Down = down;
+}
+
+void DrawPlayerTab() {
+    ImGui::TextUnformatted("Player vehicle");
+    ImGui::Separator();
+    ImGui::InputText("Vehicle collection", gVehicleName,
+                     sizeof(gVehicleName));
+    ImGui::SameLine();
+    if (ImGui::Button("Scan"))
+        ScanPlayer(gVehicleName);
+    ImGui::SameLine();
+    if (ImGui::Button("Detect"))
+        ScanPlayer(nullptr);
+    ImGui::TextWrapped(
+        "The automatic name is available only with SkipFE. Normal play may "
+        "require a known collection name such as bmwm3gtre46.");
+
+    ImGui::Spacing();
+    if (!gPlayer.pvehicle) {
+        ImGui::TextDisabled("No vehicle loaded.");
+        return;
+    }
+
+    ImGui::Text("Loaded: %s", gPlayer.name.c_str());
+    if (ImGui::BeginTable("player_stats", 4,
+                          ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV |
+                          ImGuiTableFlags_SizingStretchProp)) {
+        ImGui::TableSetupColumn("Stat", ImGuiTableColumnFlags_WidthFixed, 180.0f);
+        ImGui::TableSetupColumn("Value");
+        ImGui::TableSetupColumn("Delta");
+        ImGui::TableSetupColumn("Actions", ImGuiTableColumnFlags_WidthFixed,
+                                150.0f);
+        ImGui::TableHeadersRow();
+
+        for (size_t index = 0; index < kStatCount; ++index) {
+            StatEdit &edit = gPlayerEdits[index];
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::TextUnformatted(kStats[index].label);
+            ImGui::TableSetColumnIndex(1);
+            ImGui::BeginDisabled(!edit.available);
+            ImGui::PushItemWidth(-1.0f);
+            char valueId[32];
+            std::snprintf(valueId, sizeof(valueId), "##value%zu", index);
+            ImGui::InputFloat(valueId, &edit.value, 0.0f, 0.0f, "%.4f");
+            ImGui::TableSetColumnIndex(2);
+            char deltaId[32];
+            std::snprintf(deltaId, sizeof(deltaId), "##delta%zu", index);
+            ImGui::InputFloat(deltaId, &edit.delta, 0.0f, 0.0f, "%.4f");
+            ImGui::PopItemWidth();
+            ImGui::TableSetColumnIndex(3);
+            char setId[40];
+            std::snprintf(setId, sizeof(setId), "Set##set%zu", index);
+            if (ImGui::Button(setId))
+                ApplyPlayerStat(index, false);
+            ImGui::SameLine();
+            char addId[40];
+            std::snprintf(addId, sizeof(addId), "Add##add%zu", index);
+            if (ImGui::Button(addId))
+                ApplyPlayerStat(index, true);
+            ImGui::EndDisabled();
+        }
+        ImGui::EndTable();
+    }
+    ImGui::TextWrapped(
+        "Acceleration scales the entire nine-point torque curve. Grip shifts "
+        "both axles of static and dynamic grip by the same amount.");
+}
+
+void DrawPoliceTab() {
+    ImGui::TextUnformatted("Police collections");
+    ImGui::Separator();
+    if (ImGui::Button("Scan police collections"))
+        ScanPolice();
+    ImGui::SameLine();
+    ImGui::TextDisabled("%zu loaded", gCops.size());
+    ImGui::InputFloat("Mass delta", &gCopMassDelta, 0.0f, 0.0f, "%.3f");
+    ImGui::SameLine();
+    if (ImGui::Button("Apply mass delta"))
+        ApplyPoliceDelta(false, gCopMassDelta);
+    ImGui::InputFloat("Health delta", &gCopHealthDelta, 0.0f, 0.0f, "%.3f");
+    ImGui::SameLine();
+    if (ImGui::Button("Apply health delta"))
+        ApplyPoliceDelta(true, gCopHealthDelta);
+
+    if (ImGui::BeginTable("cop_stats", 3,
+                          ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders |
+                          ImGuiTableFlags_ScrollY, ImVec2(0.0f, 280.0f))) {
+        ImGui::TableSetupColumn("Collection");
+        ImGui::TableSetupColumn("Mass");
+        ImGui::TableSetupColumn("Health");
+        ImGui::TableHeadersRow();
+        for (Vehicle &cop : gCops) {
+            float mass = 0.0f;
+            float health = 0.0f;
+            const bool hasMass = GetScalar(cop.pvehicle, "MASS", mass);
+            const bool hasHealth =
+                GetScalar(cop.damage, "HIT_POINTS", health);
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::TextUnformatted(cop.name.c_str());
+            ImGui::TableSetColumnIndex(1);
+            hasMass ? ImGui::Text("%.3f", mass)
+                    : ImGui::TextDisabled("n/a");
+            ImGui::TableSetColumnIndex(2);
+            hasHealth ? ImGui::Text("%.3f", health)
+                      : ImGui::TextDisabled("n/a");
+        }
+        ImGui::EndTable();
+    }
+    ImGui::TextWrapped(
+        "Shared attribute collections are updated only once. Effects apply "
+        "when the relevant vehicle is spawned again.");
+}
+
+void DrawWorldTab() {
+    ImGui::TextUnformatted("AI and traffic");
+    ImGui::Separator();
+    if (ImGui::Button("Read current globals"))
+        ReadWorldSettings();
+    ImGui::Checkbox("Disable newly spawned police", &gDisableCops);
+    ImGui::Checkbox("Disable newly spawned traffic", &gDisableTraffic);
+    ImGui::SliderFloat("SkipFE traffic density",
+                       &gTrafficDensity, 0.0f, 2.0f, "%.2f");
+    if (ImGui::Button("Apply world settings"))
+        ApplyWorldSettings();
+
+    ImGui::Spacing();
+    ImGui::TextUnformatted("Player AI ownership");
+    ImGui::Separator();
+    if (ImGui::Button("Force AI control"))
+        SetAIControl(true);
+    ImGui::SameLine();
+    if (ImGui::Button("Release AI control"))
+        SetAIControl(false);
+    ImGui::TextWrapped(
+        "These controls call verified retail game functions. They affect the "
+        "active player AI controller rather than editing a vehicle collection.");
+}
+
+void DrawAboutTab() {
+    ImGui::TextUnformatted("NFSMW Stat Console 2.0");
+    ImGui::Separator();
+    ImGui::BulletText("F11: show or hide this overlay");
+    ImGui::BulletText("Mouse, typing, and keyboard navigation are active while open");
+    ImGui::BulletText("Changes target the retail NFSMW attribute vault");
+    ImGui::BulletText("ImGui 1.91.6, MIT licensed and vendored in extern/imgui");
+    ImGui::Spacing();
+    ImGui::TextWrapped(
+        "Attribute data is shared. A value changed here can affect other cars "
+        "using the same engine, tires, transmission, or damage collection, "
+        "and is not a permanent save-file edit.");
+}
+
+void DrawOverlay() {
+    ImGuiViewport *viewport = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(
+        ImVec2(viewport->WorkPos.x + 24.0f,
+               viewport->WorkPos.y + 28.0f),
+        ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(720.0f, 610.0f), ImGuiCond_FirstUseEver);
+
+    if (ImGui::Begin("NFSMW Stat Console##main", &gVisible,
+                     ImGuiWindowFlags_NoCollapse)) {
+        ImGui::TextUnformatted("Performance, pursuit, and traffic controls");
+        ImGui::SameLine();
+        ImGui::TextDisabled("F11 hides");
+        ImGui::Separator();
+
+        if (ImGui::BeginTabBar("categories")) {
+            if (ImGui::BeginTabItem("Player")) {
+                DrawPlayerTab();
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("Police")) {
+                DrawPoliceTab();
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("AI & Traffic")) {
+                DrawWorldTab();
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("About")) {
+                DrawAboutTab();
+                ImGui::EndTabItem();
+            }
+            ImGui::EndTabBar();
+        }
+
+        ImGui::Separator();
+        ImGui::TextColored(gStatus.error
+                               ? ImVec4(1.0f, 0.40f, 0.25f, 1.0f)
+                               : ImVec4(0.45f, 0.85f, 0.55f, 1.0f),
+                           "%s", gStatus.text.c_str());
+    }
+    ImGui::End();
+}
+
+void OnEndScene(void *rawDevice) {
+    if (gShuttingDown)
+        return;
+    IDirect3DDevice9 *device = static_cast<IDirect3DDevice9 *>(rawDevice);
+    if (!device)
+        return;
+    if (!gImGuiInitialized && !InitializeOverlay(device))
+        return;
+    if (device != gDevice)
+        return;
+
+    PollHotkey();
+    if (!gVisible)
+        return;
+
+    ImGui_ImplDX9_NewFrame();
+    ImGui_ImplWin32_NewFrame();
+    ImGui::NewFrame();
+    DrawOverlay();
+    ImGui::EndFrame();
+    ImGui::Render();
+    ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
+}
+
+void OnReset(void *, int post) {
+    if (!gImGuiInitialized)
+        return;
+    if (!post)
+        ImGui_ImplDX9_InvalidateDeviceObjects();
+    else
+        ImGui_ImplDX9_CreateDeviceObjects();
+}
+
+void ShutdownOverlay() {
+    if (InterlockedCompareExchange(&gShuttingDown, 1, 0))
+        return;
+
+    nfsmw_d3d9_uninstall();
+    if (gWindowHooked && gWindow && gOriginalWndProc)
+        SetWindowLongPtrA(gWindow, GWLP_WNDPROC,
+                          reinterpret_cast<LONG_PTR>(gOriginalWndProc));
+    if (gImGuiInitialized) {
+        ImGui_ImplDX9_Shutdown();
+        ImGui_ImplWin32_Shutdown();
+        ImGui::DestroyContext();
+    }
+    gWindowHooked = false;
+    gImGuiInitialized = false;
+    gOriginalWndProc = nullptr;
+    gWindow = nullptr;
+    gDevice = nullptr;
 }
 
 } // namespace
 
 NFSMW_PLUGIN_MAIN() {
-    OpenConsole();
-    std::printf("NFSMW Stat Console 1.0.0 - type 'help'\n");
+    gF11Down = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
+    gDisableTraffic =
+        IsReadable(reinterpret_cast<void *>(NFSMW_GLOBAL_SkipFEDisableTraffic),
+                   sizeof(bool)) &&
+        *reinterpret_cast<bool *>(NFSMW_GLOBAL_SkipFEDisableTraffic);
+    gDisableCops =
+        IsReadable(reinterpret_cast<void *>(NFSMW_GLOBAL_SkipFEDisableCops),
+                   sizeof(bool)) &&
+        *reinterpret_cast<bool *>(NFSMW_GLOBAL_SkipFEDisableCops);
+    const float *density =
+        reinterpret_cast<const float *>(NFSMW_GLOBAL_SkipFETrafficDensity);
+    if (IsReadable(density, sizeof(float)) && std::isfinite(*density))
+        gTrafficDensity = *density;
+    nfsmw_d3d9_install(&OnEndScene, &OnReset);
+    return NFSMW_OK;
+}
 
-    for (;;) {
-        std::string line = ReadLine("> ");
-        if (line == "\x04" || Lower(line) == "exit") break;
-        if (line.empty()) continue;
+extern "C" NFSMW_EXPORT void NFSMWStatConsole_Unload() {
+    ShutdownOverlay();
+}
 
-        size_t sp = line.find(' ');
-        std::string cmd = Lower(line.substr(0, sp));
-        std::string arg = sp == std::string::npos ? "" : line.substr(line.find_first_not_of(' ', sp));
-
-        if (cmd == "help" || cmd == "?") { Help(); continue; }
-        if (cmd == "scan")   { Scan(); continue; }
-        if (cmd == "police") { ScanPolice(); continue; }
-        if (cmd == "car")    { g_carOverride = Lower(arg); Scan(); continue; }
-
-        if (cmd == "copmass" || cmd == "cophealth") {
-            if (g_cops.empty()) { std::printf("Run 'police' first.\n"); continue; }
-            if (arg.empty()) arg = ReadLine("Change: ");
-            ApplyPoliceChange(cmd == "cophealth", arg);
-            continue;
-        }
-
-        bool handled = false;
-        for (const Stat &s : kStats) {
-            if (cmd != s.command) continue;
-            handled = true;
-            if (!g_havePlayer) { std::printf("Run 'scan' first.\n"); break; }
-            if (arg.empty()) arg = ReadLine("Change: ");
-            ApplyChange(s, arg);
-            break;
-        }
-        if (!handled) std::printf("Unknown command '%s'. Type 'help'.\n", cmd.c_str());
-    }
+extern "C" NFSMW_EXPORT int BepInExNativePlugin_Unload() {
+    ShutdownOverlay();
     return NFSMW_OK;
 }
