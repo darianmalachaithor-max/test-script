@@ -64,9 +64,10 @@ MSVC runtime and all ImGui code linked in. The DLL output is retained only for
 BepInEx/native-loader workflows. Dear ImGui and its Win32/DirectX 9 backends
 are vendored under `extern/imgui/`.
 
-The menu is visible on the first successful render-frame initialization.
-**F11** hides it and then edge-toggles it on/off. Mouse and keyboard input are
-captured only while the menu is visible.
+The menu starts hidden. **F11** shows it and then edge-toggles it on/off.
+Holding F11 does not repeatedly toggle the overlay. Mouse and keyboard input
+are captured only while the menu is visible, and D3D9 Reset/device changes do
+not alter the visibility state.
 
 ## Troubleshooting no-overlay loads
 
@@ -79,8 +80,8 @@ D3D9 hook worker waiting for a live device
 D3D9 Present hook installed
 D3D9 render callback received
 ImGui Win32/DX9 initialized
-F11: overlay hidden
 F11: overlay visible
+F11: overlay hidden
 ```
 
 `EndScene hook installed` is a valid fallback for a title/device path where the

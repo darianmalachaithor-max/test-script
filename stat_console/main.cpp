@@ -615,7 +615,7 @@ float gTrafficDensity = 1.0f;
 bool gDisableTraffic = false;
 bool gDisableCops = false;
 
-bool gVisible = true;
+bool gVisible = false;
 bool gF11Down = false;
 bool gImGuiInitialized = false;
 bool gWindowHooked = false;
@@ -623,8 +623,12 @@ volatile LONG gShuttingDown = 0;
 HWND gWindow = nullptr;
 WNDPROC gOriginalWndProc = nullptr;
 IDirect3DDevice9 *gDevice = nullptr;
+IDirect3DDevice9 *gInitFailedDevice = nullptr;
 bool gInitFailureLogged = false;
 bool gRenderCallbackLogged = false;
+bool gDuplicateCallbackLogged = false;
+bool gDuplicateInitLogged = false;
+volatile LONG gFrameActive = 0;
 
 std::string RuntimeLogPath() {
     char modulePath[MAX_PATH] = {};
@@ -1551,6 +1555,17 @@ void ConfigureStyle() {
 }
 
 bool InitializeOverlay(IDirect3DDevice9 *device) {
+    if (gImGuiInitialized)
+        return device == gDevice;
+    if (device == gInitFailedDevice) {
+        if (!gDuplicateInitLogged) {
+            RuntimeLog("ImGui duplicate init suppressed for the same device");
+            gDuplicateInitLogged = true;
+        }
+        return false;
+    }
+    gInitFailedDevice = device;
+
     D3DDEVICE_CREATION_PARAMETERS creation{};
     if (FAILED(device->GetCreationParameters(&creation)) ||
         !creation.hFocusWindow) {
@@ -1594,7 +1609,9 @@ bool InitializeOverlay(IDirect3DDevice9 *device) {
     }
     gWindowHooked = true;
     gImGuiInitialized = true;
+    gInitFailedDevice = nullptr;
     gInitFailureLogged = false;
+    gDuplicateInitLogged = false;
     RuntimeLog("ImGui Win32/DX9 initialized");
     return true;
 }
@@ -1981,7 +1998,7 @@ void DrawOverlay() {
         ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(820.0f, 660.0f), ImGuiCond_FirstUseEver);
 
-    if (ImGui::Begin("NFSMW Stat Console##main", &gVisible,
+    if (ImGui::Begin("NFSMW Stat Console##main", nullptr,
                      ImGuiWindowFlags_NoCollapse)) {
         ImGui::TextUnformatted("Performance, pursuit, and traffic controls");
         ImGui::SameLine();
@@ -2024,6 +2041,17 @@ void DrawOverlay() {
 void OnEndScene(void *rawDevice) {
     if (gShuttingDown)
         return;
+    if (InterlockedCompareExchange(&gFrameActive, 1, 0) != 0) {
+        if (!gDuplicateCallbackLogged) {
+            RuntimeLog("Duplicate/reentrant render callback ignored");
+            gDuplicateCallbackLogged = true;
+        }
+        return;
+    }
+    struct FrameGuard {
+        ~FrameGuard() { InterlockedExchange(&gFrameActive, 0); }
+    } frameGuard;
+
     IDirect3DDevice9 *device = static_cast<IDirect3DDevice9 *>(rawDevice);
     if (!device)
         return;
@@ -2032,7 +2060,9 @@ void OnEndScene(void *rawDevice) {
         gRenderCallbackLogged = true;
     }
     if (gImGuiInitialized && device != gDevice) {
-        RuntimeLog("D3D9 device changed; deferring overlay reinitialization");
+        RuntimeLog(gVisible
+                       ? "D3D9 device changed; preserving visible state"
+                       : "D3D9 device changed; preserving hidden state");
         if (gWindowHooked && gWindow && gOriginalWndProc)
             SetWindowLongPtrA(
                 gWindow, GWLP_WNDPROC,
@@ -2045,6 +2075,8 @@ void OnEndScene(void *rawDevice) {
         gOriginalWndProc = nullptr;
         gWindow = nullptr;
         gDevice = nullptr;
+        gInitFailedDevice = nullptr;
+        gDuplicateInitLogged = false;
     }
     if (!gImGuiInitialized && !InitializeOverlay(device))
         return;
@@ -2065,10 +2097,17 @@ void OnEndScene(void *rawDevice) {
 }
 
 void OnReset(void *, int post) {
+    if (post && gInitFailedDevice) {
+        gInitFailedDevice = nullptr;
+        gDuplicateInitLogged = false;
+        RuntimeLog("D3D9 reset: ImGui initialization rearmed");
+    }
     if (!gImGuiInitialized)
         return;
     if (!post) {
-        RuntimeLog("D3D9 reset: invalidating ImGui device objects");
+        RuntimeLog(gVisible
+                       ? "D3D9 reset: invalidating while overlay visible"
+                       : "D3D9 reset: invalidating while overlay hidden");
         ImGui_ImplDX9_InvalidateDeviceObjects();
     } else {
         RuntimeLog(ImGui_ImplDX9_CreateDeviceObjects()
@@ -2101,6 +2140,7 @@ void ShutdownOverlay() {
 
 NFSMW_PLUGIN_MAIN() {
     RuntimeLog("ASI plugin main entered in speed.exe");
+    RuntimeLog("Overlay visibility initialized hidden; awaiting F11");
     gF11Down = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
     gDisableTraffic =
         IsReadable(reinterpret_cast<void *>(NFSMW_GLOBAL_SkipFEDisableTraffic),
